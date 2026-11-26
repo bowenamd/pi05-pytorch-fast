@@ -241,12 +241,18 @@ Measured 2026-10-15 (83 samples, ref = stock lerobot fp32):
 Nearly all deviation comes from W4A4 on the prefix LM; bf16/compile/layout changes are
 lossless (>= 0.9999), and token trimming/camera cache add none.
 
-Compiled runs are not bit-reproducible across processes: two processes of the same
-config, loading the same cached compiled graph, agree only to cos ≈ 0.995 (max |Δ| ≈
-0.07-0.15 in normalized actions), and W4A4 amplifies the difference. Within one process
-and in eager mode (`PI05_COMPILE=0`) results are bit-identical, so use eager runs to show
-that two versions are equal (e.g. v1 vs v2 kernels, stock vs fast loader), and compare
-compiled configs only against the fp32 reference.
+Compiled results depend on the Inductor cache. When a kernel has no cached tuning result,
+Inductor picks its Triton launch config (block sizes, including reduction blocks) by
+timing candidates on the GPU, and the winner varies with timing noise. Two compiles from
+empty caches chose different configs for 18 of 54 autotuned kernels and gave different
+actions (cos down to 0.978, max |Δ| 0.9 in normalized actions; W4A4 amplifies the
+reordering). Once the choices are cached, every later process reuses them and is
+bit-identical (verified under background GPU load). So `env.sh` keeps the cache in
+`~/.cache/pi05-pytorch-fast/inductor` (`TORCHINDUCTOR_CACHE_DIR`) instead of the default
+`/tmp/torchinductor_$USER`, which is wiped on reboot. Results still differ between
+machines or after deleting the cache; `TORCHINDUCTOR_DETERMINISTIC=1` removes timing from
+the choice (cold compiles bit-identical) at ~+3.5 ms. To show that two code versions are
+equal, use eager runs (`PI05_COMPILE=0`) or compiled runs that share one warm cache.
 
 ## Resource utilization (CPU / GPU / DRAM)
 
@@ -434,6 +440,8 @@ pi05-pytorch-fast/
 | `PI05_FAST_LOAD` | `1` | Low-peak loader (meta init, W4A4 swap before loading, streamed weights). `0` = stock `PI05Policy.from_pretrained` |
 | `PI05_DROP_LM_HEAD` | `1` | Drop the unused PaliGemma and expert `lm_head` weights (−1.47 GB GPU) |
 | `PI05_CACHE_EMPTY_CAM` | `0` (off) | Cache the empty-camera SigLIP embedding. With `empty_cameras=1` the placeholder camera is a constant `-1` image, so its embedding never changes, yet a full vision forward runs on it every frame. Caching it batches only the real cameras (−7 ms). Not bit-exact: bf16 SigLIP output depends on batch size (rel err ~4e-3) |
+| `TORCHINDUCTOR_CACHE_DIR` | `~/.cache/pi05-pytorch-fast/inductor` | Inductor/Triton cache including tuned kernel configs. Kept out of `/tmp` so results stay identical across reboots; deleting it re-tunes and changes outputs slightly (see [fidelity](#output-fidelity-vs-baseline-cosine-similarity)) |
+| `TORCHINDUCTOR_DETERMINISTIC` | unset | `1`: choose kernel configs without GPU timing, so cold compiles are reproducible (~+3.5 ms) |
 | `SNAPFLOW_TEACHER_POLICY` | `~/model_data/pi05_libero_v044` | Processor json/safetensors |
 | `PALIGEMMA_TOKENIZER_PATH` | `~/model_data/paligemma2-3b-pt-224` | Local tokenizer |
 

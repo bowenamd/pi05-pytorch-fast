@@ -65,6 +65,8 @@ write_env_snippet() {
     echo "export PYTORCH_TUNABLEOP_ENABLED=\"\${PYTORCH_TUNABLEOP_ENABLED:-1}\""
     echo "export PYTORCH_TUNABLEOP_TUNING=\"\${PYTORCH_TUNABLEOP_TUNING:-0}\""
     echo "export PYTORCH_TUNABLEOP_FILENAME=\"\${PYTORCH_TUNABLEOP_FILENAME:-${PKG_ROOT}/configs/tunableop/gfx1151_fast%d.csv}\""
+    # Persistent: /tmp is wiped on reboot, and a cold cache re-runs timing-based autotuning (new numerics).
+    echo "export TORCHINDUCTOR_CACHE_DIR=\"\${TORCHINDUCTOR_CACHE_DIR:-\${XDG_CACHE_HOME:-\${HOME}/.cache}/pi05-pytorch-fast/inductor}\""
     echo "# shellcheck disable=SC1091"
     echo "source \"${VENV_DIR}/bin/activate\""
     echo "export PYTHONPATH=\"${PKG_ROOT}:\${PYTHONPATH:-}\""
