@@ -92,13 +92,17 @@ def _batched_embed_prefix(self, images, img_masks, tokens, masks):
     embs, pad_masks, att_masks = [], [], []
     num_images = len(images)
     bsize = images[0].shape[0]
-    pool_last = _use_embedl_empty_cam_pool(self) and num_images >= 1
+    # Empty-camera slots trail the real cameras; callers may drop them and pass only the real ones.
+    n_empty_cfg = int(getattr(self.config, "empty_cameras", 0) or 0)
+    n_slots = len(getattr(self.config, "image_features", None) or {}) or num_images
+    n_empty = max(0, min(n_empty_cfg, num_images - (n_slots - n_empty_cfg)))
+    pool_last = _use_embedl_empty_cam_pool(self) and n_empty > 0
 
     def image_embed_func(img):
         return self.paligemma_with_expert.embed_image(img)
 
     # Trailing empty cameras are a constant -1 image; reuse their cached embedding.
-    n_cached = getattr(self, "_n_empty_cams", 0) if hasattr(self, "_empty_cam_emb") else 0
+    n_cached = min(getattr(self, "_n_empty_cams", 0), n_empty) if hasattr(self, "_empty_cam_emb") else 0
     n_real = num_images - n_cached if n_cached and num_images > n_cached else num_images
     batched_images = torch.cat(images[:n_real], dim=0)
     batched_emb = self._apply_checkpoint(image_embed_func, batched_images)
@@ -215,7 +219,8 @@ def install_lang_token_trim(model) -> bool:
 
     model.sample_actions = _trimmed
     print(
-        f"rocm-opt: lang tokens trimmed to {budget} (prefix {576 + budget} vs 776)",
+        f"rocm-opt: lang tokens trimmed to {budget} (prefix {576 + budget} vs 776; "
+        f"{512 + budget} vs 712 without the empty-camera slot)",
         flush=True,
     )
     return True

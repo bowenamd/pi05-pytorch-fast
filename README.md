@@ -198,6 +198,30 @@ v2 padding matters: with an unpadded power-of-2 weight row stride the same kerne
 The synthetic prompt fills 52 of the 200 padded language tokens, matching LIBERO-10
 (`PI05_BENCH_LANG_LEN` overrides it).
 
+### Two cameras only (no empty-camera slot)
+
+The checkpoint has two real cameras plus one `empty_camera_0` slot. `PI05_BENCH_CAMS=2`
+passes only the two real cameras: both get full SigLIP (256 tokens each), and the prefix
+drops the 64 pooled empty-camera tokens (776 → 712, or 640 → 576 with
+`PI05_LANG_TOKENS=64`). `embed_prefix` pools and caches a trailing image as the empty
+camera only when the image list includes that slot.
+
+Measured 2026-12-09 (`PI05_BENCH_ITERS=100`; absolute numbers depend on power settings, compare within a column pair):
+
+| Config | 3 cams (2 + empty) | 2 cams |
+|---|---|---|
+| default | 113.1 ms | **94.5 ms** (saves one SigLIP forward + 64 tokens) |
+| fastest (fast knobs + v2 + GLU + TunableOp) | 69.1-72.0 ms (p10 69.0) | **67.7-68.4 ms** (p10 67.4) |
+
+With `PI05_CACHE_EMPTY_CAM=1` the empty camera already skips SigLIP, so two cameras only
+save the 64 prefix tokens (~1.5-2 ms). The 2-camera prefix shapes (attention bmm M=576)
+are not in `configs/tunableop/gfx1151_fast0.csv`; the fastest 2-camera numbers above use
+a copy of the CSV tuned once with `PYTORCH_TUNABLEOP_TUNING=1` (untuned: 68.4 ms).
+
+When the empty camera is masked out (as LeRobot does), dropping its slot does not change
+the computation: eager bf16 actions match the 3-slot path at cos 0.99983 (bf16 rounding).
+With W4A4 the two paths reach cos 0.986, the usual W4A4 amplification of small differences.
+
 `download_checkpoints.sh` rewrites SnapFlow `config.json` once (drops `_reflex_*`
 keys that stock LeRobot rejects). Later eval/bench runs are a no-op if already clean.
 

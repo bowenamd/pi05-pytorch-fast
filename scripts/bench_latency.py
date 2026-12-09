@@ -42,10 +42,12 @@ def main() -> None:
     policy = PI05Policy.from_pretrained(str(load))
     model = policy.model
     device = next(model.parameters()).device
+    # 3 = two real cameras + the empty-camera slot; 2 drops the empty slot (real cameras only).
+    n_cams = int(os.environ.get("PI05_BENCH_CAMS", "3"))
     images = [
-        torch.randn(1, 3, 224, 224, device=device, dtype=torch.float32) for _ in range(3)
+        torch.randn(1, 3, 224, 224, device=device, dtype=torch.float32) for _ in range(n_cams)
     ]
-    img_masks = [torch.ones(1, device=device, dtype=torch.bool) for _ in range(3)]
+    img_masks = [torch.ones(1, device=device, dtype=torch.bool) for _ in range(n_cams)]
     tokens = torch.randint(1, 1000, (1, 200), device=device)
     # Real prompts fill only part of the padded 200-token stream (LIBERO-10 uses ~52).
     lang_len = max(1, min(int(os.environ.get("PI05_BENCH_LANG_LEN", "52")), 200))
