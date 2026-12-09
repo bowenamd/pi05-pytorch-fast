@@ -222,6 +222,39 @@ When the empty camera is masked out (as LeRobot does), dropping its slot does no
 the computation: eager bf16 actions match the 3-slot path at cos 0.99983 (bf16 rounding).
 With W4A4 the two paths reach cos 0.986, the usual W4A4 amplification of small differences.
 
+### AOTInductor (`.so`) vs. torch.compile
+
+```bash
+PI05_BENCH_CAMS=2 PI05_LANG_TOKENS=64 PI05_CACHE_EMPTY_CAM=1 PI05_W4A4_KERNEL=v2 PI05_W4A4_GLU=1 \
+    python scripts/bench_aoti.py
+```
+
+`scripts/bench_aoti.py` exports `sample_actions_1step` with `torch.export`, compiles it with
+`aoti_compile_and_package` (same Inductor passes and mode options), and times both paths
+interleaved in one process. The package (~3.6 GB, weights included) is cached under
+`~/.cache/pi05-pytorch-fast/aoti/`, one file per camera count / token bucket / W4A4 knobs;
+`PI05_AOTI_REBUILD=1` re-exports (~1 min). The AOTI build uses a throwaway Inductor
+cache so it cannot change the shared cache that `torch.compile` runs reuse.
+
+Measured 2026-12-09, fastest 2-camera config, 8 runs (`PI05_BENCH_ITERS=100` except one at 30):
+
+| Path | E2E median | CPU time to enqueue one inference |
+|---|---:|---:|
+| torch.compile | 63.6-64.6 ms | ~7.0 ms |
+| AOTInductor | 63.0-63.8 ms | ~5.7 ms |
+
+AOTI is 0.1-0.9 ms faster (typically ~0.7 ms, ~1%). It runs the same kernels; it only
+removes Dynamo guards and the Python launch wrapper, and the CPU already finishes enqueueing ~57 ms before
+the GPU does, so only the start of each inference is exposed. Removing the
+`masks.any()` sync in the language-token trim measured ~0.1 ms, within noise.
+
+Limits: static shapes (each camera count / token bucket needs its own package; the
+200-token fallback for long instructions is not covered), and the W4A4 ops are Python
+custom ops, so the package still loads in Python. Outputs follow the usual compile
+behaviour: AOTI and torch.compile pick Triton configs by timing, so their actions differ
+from eager and from each other at W4A4 noise level (cos vs eager 0.92-0.99 for both on a
+synthetic input); see the next section for how fidelity is measured.
+
 `download_checkpoints.sh` rewrites SnapFlow `config.json` once (drops `_reflex_*`
 keys that stock LeRobot rejects). Later eval/bench runs are a no-op if already clean.
 
@@ -441,6 +474,7 @@ pi05-pytorch-fast/
     ├── pack_w4a4_prefix.py
     ├── libero_eval.py
     ├── bench_latency.py
+    ├── bench_aoti.py           # AOTInductor .so vs torch.compile latency
     ├── compare_cosine.py       # action cosine similarity vs. baseline
     ├── monitor_util.py         # CPU/GPU/DRAM sampler -> CSV + summary
     ├── profile_mem_compute.py  # per-kernel L2-miss traffic vs compute (rocprofv3)
