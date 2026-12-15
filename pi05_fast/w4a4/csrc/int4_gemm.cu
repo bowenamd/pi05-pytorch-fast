@@ -105,14 +105,25 @@ __device__ __forceinline__ float gelu_tanh(float x) {
 }
 
 // GLU=true: B = gate, B2 = up (same shape); C = fp16(gelu_tanh(fp16 gate) * fp16 up).
-template <int TBM, int TBN, int TBK, int WGM, int WGN, bool GLU, bool FullTiles = false>
+template <int TBM, int TBN, int TBK, int WGM, int WGN, bool GLU, bool FullTiles = false,
+          int FixedK = 0>
 __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
     const int* __restrict__ A, const int* __restrict__ B, const int* __restrict__ B2,
     _Float16* __restrict__ C, const float* __restrict__ sa, int M, int N, int K, int LDB) {
   constexpr int NT = WGM * WGN * 32;
   constexpr int KW = TBK / 8;
-  constexpr int LD4 = KW / 4 + 1;  // LDS row pitch in int4v (+1 pad)
   constexpr int CPR = KW / 4;
+  constexpr bool Swizzle = FixedK && !GLU;
+  constexpr int LD4 = CPR + (Swizzle ? 0 : 1);
+  auto lds_offset = [](int row, int col) {
+    // Swizzle each group of eight int4v vectors instead of padding rows.
+    // Two double-buffered 32 KiB down projection workgroups fit in 64 KiB LDS.
+    if constexpr (Swizzle) {
+      static_assert(CPR == 4);
+      col ^= (row / 2) % 4;
+    }
+    return row * LD4 + col;
+  };
   constexpr int WTM = TBM / WGM, WTN = TBN / WGN;
   constexpr int VMI = WTM / 16, VNI = WTN / 16;
   constexpr int NB = GLU ? 2 : 1;
@@ -121,7 +132,7 @@ __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
   __shared__ int4v As[2][TBM * LD4];
   __shared__ int4v Bs[2][NB * TBN * LD4];
   static_assert(sizeof(As) >= WGM * WGN * 16 * 32 * sizeof(_Float16));
-  const int KWT = K / 8;
+  const int KWT = (FixedK ? FixedK : K) / 8;
   const int bm = blockIdx.y * TBM, bn = blockIdx.x * TBN, tid = threadIdx.x;
   const int wid = tid / 32, lid = tid % 32, lane = lid % 16, wm = wid / WGN, wn = wid % WGN;
   int4v ra[LA], rb[LB];
@@ -142,12 +153,12 @@ __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
 #pragma unroll
     for (int i = 0; i < LA; i++) {
       const int x = tid + i * NT;
-      if (x < TBM * CPR) As[b][(x / CPR) * LD4 + x % CPR] = ra[i];
+      if (x < TBM * CPR) As[b][lds_offset(x / CPR, x % CPR)] = ra[i];
     }
 #pragma unroll
     for (int i = 0; i < LB; i++) {
       const int x = tid + i * NT;
-      if (x < NB * TBN * CPR) Bs[b][(x / CPR) * LD4 + x % CPR] = rb[i];
+      if (x < NB * TBN * CPR) Bs[b][lds_offset(x / CPR, x % CPR)] = rb[i];
     }
   };
   int8v acc[NB][VMI][VNI];
@@ -161,6 +172,7 @@ __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
   sstore(0);
   __syncthreads();
   int buf = 0;
+#pragma unroll (FixedK ? 2 : 1)
   for (int k0 = 0; k0 < KWT; k0 += KW) {
     const bool more = k0 + KW < KWT;
     if (more) gload(k0 + KW);
@@ -168,11 +180,11 @@ __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
     for (int kc = 0; kc < CPR; kc++) {
       int4v af[VMI], bf[NB][VNI];
 #pragma unroll
-      for (int mi = 0; mi < VMI; mi++) af[mi] = As[buf][(wm * WTM + mi * 16 + lane) * LD4 + kc];
+      for (int mi = 0; mi < VMI; mi++) af[mi] = As[buf][lds_offset(wm * WTM + mi * 16 + lane, kc)];
 #pragma unroll
       for (int g = 0; g < NB; g++)
 #pragma unroll
-        for (int ni = 0; ni < VNI; ni++) bf[g][ni] = Bs[buf][(g * TBN + wn * WTN + ni * 16 + lane) * LD4 + kc];
+        for (int ni = 0; ni < VNI; ni++) bf[g][ni] = Bs[buf][lds_offset(g * TBN + wn * WTN + ni * 16 + lane, kc)];
 #pragma unroll
       for (int h = 0; h < 2; h++)
 #pragma unroll
@@ -500,7 +512,14 @@ static torch::Tensor gemm_from_q(const QuantizedX& qx, torch::Tensor w) {
     _Float16* C = reinterpret_cast<_Float16*>(y.data_ptr<at::Half>());
     const float* sa = qx.sa.data_ptr<float>();
     // Tile configs picked per shape on gfx1151 (M=640 microbench, scripts/gemm_micro.py).
-    if (N <= 512 && K % 128 == 0) {
+    if (M == 576 && N == 2048 && (K == 16384 || K == 2048) &&
+        c10::utils::check_env("PI05_W4A4_FIXED_K").value_or(false)) {
+      dim3 grid(N / 128, (M + 127) / 128);
+      if (K == 16384)
+        gemm_iu4_v2<128, 128, 128, 4, 2, false, false, 16384><<<grid, 256, 0, stream>>>(A, B, nullptr, C, sa, M, N, K, LDB);
+      else
+        gemm_iu4_v2<128, 128, 128, 4, 2, false, false, 2048><<<grid, 256, 0, stream>>>(A, B, nullptr, C, sa, M, N, K, LDB);
+    } else if (N <= 512 && K % 128 == 0) {
       dim3 grid((N + 127) / 128, (M + 63) / 64);
       gemm_iu4_v2<64, 128, 128, 2, 2, false><<<grid, 128, 0, stream>>>(A, B, nullptr, C, sa, M, N, K, LDB);
     } else if (K >= 8192 && K % 128 == 0) {
@@ -555,16 +574,19 @@ static torch::Tensor int4_gemm_glu(torch::Tensor x, torch::Tensor wg, torch::Ten
   auto y = torch::empty({qx.M, (long)N}, torch::TensorOptions().dtype(torch::kHalf).device(qx.x2.device()));
   const c10::cuda::CUDAGuard guard(qx.x2.device());
   hipStream_t stream = at::cuda::getCurrentCUDAStream();
-  const auto launch = [&]<int Rows, bool FullTiles>() {
+  const auto launch = [&]<int Rows, bool FullTiles, int FixedK = 0>() {
     dim3 grid(N / 64, (M + Rows - 1) / Rows);
-    gemm_iu4_v2<Rows, 64, 64, 4, 2, true, FullTiles><<<grid, 256, 0, stream>>>(
+    gemm_iu4_v2<Rows, 64, 64, 4, 2, true, FullTiles, FixedK><<<grid, 256, 0, stream>>>(
         qx.q.data_ptr<int>(), wg.data_ptr<int>(), wu.data_ptr<int>(),
         reinterpret_cast<_Float16*>(y.data_ptr<at::Half>()), qx.sa.data_ptr<float>(),
         M, N, K, static_cast<int>(wg.stride(0)));
   };
   // 2 x 256 image tokens + 64 language tokens: three full tiles instead of five with a half tail.
   if (M == 576 && N == 16384 && K == 2048 && c10::utils::check_env("PI05_W4A4_M576").value_or(false)) {
-    launch.operator()<192, true>();
+    if (c10::utils::check_env("PI05_W4A4_FIXED_K").value_or(false))
+      launch.operator()<192, true, 2048>();
+    else
+      launch.operator()<192, true>();
   } else {
     launch.operator()<128, false>();
   }

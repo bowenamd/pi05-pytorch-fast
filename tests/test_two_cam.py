@@ -61,10 +61,26 @@ def test_glu_576_matches_generic_kernel(monkeypatch):
     ]
     for weight in weights:
         weight[:, 256].view(torch.float32).uniform_(0.001, 0.02)
+    monkeypatch.setenv("PI05_W4A4_FIXED_K", "0")
     monkeypatch.setenv("PI05_W4A4_M576", "0")
     reference = int4_gemm_glu(x, *weights)
     monkeypatch.setenv("PI05_W4A4_M576", "1")
     assert torch.equal(int4_gemm_glu(x, *weights), reference)
+    monkeypatch.setenv("PI05_W4A4_FIXED_K", "1")
+    assert torch.equal(int4_gemm_glu(x, *weights), reference)
+
+
+@pytest.mark.parametrize("k", [2048, 16384])
+def test_fixed_k_projection_matches_generic_kernel(monkeypatch, k):
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1151"):
+        pytest.skip("needs gfx1151 WMMA")
+    x = torch.randn(576, k, dtype=torch.float16, device="cuda")
+    w = torch.randint(-(2**31), 2**31 - 1, (2048, k // 8 + 4), dtype=torch.int32, device="cuda")
+    w[:, k // 8].view(torch.float32).uniform_(0.001, 0.02)
+    monkeypatch.setenv("PI05_W4A4_FIXED_K", "0")
+    reference = int4_gemm(x, w)
+    monkeypatch.setenv("PI05_W4A4_FIXED_K", "1")
+    assert torch.equal(int4_gemm(x, w), reference)
 
 
 @pytest.mark.parametrize("k", [2048, 16384])

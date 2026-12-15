@@ -293,6 +293,37 @@ The standalone synthetic command above measured 63.06 ms median (62.69 ms P10,
   This small run does not establish a success-rate regression or isolate its cause.
   Prefer fast quantization alone for output fidelity; static conditioning is experimental.
 
+#### Fixed-K INT4 kernels for two cameras
+
+Add `PI05_W4A4_FIXED_K=1` before HIP Graph capture (off by default):
+
+```bash
+source env.sh
+PI05_BENCH_CAMS=2 PI05_LANG_TOKENS=64 PI05_CACHE_EMPTY_CAM=1 \
+    PI05_W4A4_KERNEL=v2 PI05_W4A4_GLU=1 PI05_W4A4_M576=1 PI05_HIP_GRAPH=1 \
+    PI05_W4A4_FAST_QUANT=1 PI05_STATIC_COND=1 PI05_W4A4_FIXED_K=1 \
+    PI05_BENCH_ITERS=100 python scripts/bench_latency.py
+```
+
+For 576 rows, v2 specializes the K loop for down projection (16384), Q/O (2048)
+and the 192-row fused GLU (2048, requires `PI05_W4A4_M576=1`). Down and Q/O
+use 128-wide K tiles with an XOR column permutation instead of LDS padding.
+This reduces down projection's per-block LDS from 40 to 32 KiB without changing
+the packed weights. Other shapes keep the generic path.
+
+On 8060S (`auto`, 2026-12-15), 100 interleaved synthetic calls per configuration,
+each with its own HIP Graph, including fresh noise and language trim:
+
+| Configuration | P10 | Median | P90 |
+|---|---:|---:|---:|
+| Above command without fixed K | 63.28 ms | 67.31 ms | 67.54 ms |
+| + `PI05_W4A4_FIXED_K=1` | 61.99 ms | **65.97 ms** | 66.24 ms |
+
+Median paired saving: **1.32 ms**. The standalone command measured **62.20 ms**
+(P10 61.88, P90 65.94). Random-input kernel tests matched the generic outputs;
+no model accuracy evaluation was run for this change. Fixed K does not require
+the experimental `PI05_STATIC_COND` flag used in these timings.
+
 ### AOTInductor (`.so`) vs. torch.compile
 
 ```bash
@@ -564,6 +595,7 @@ pi05-pytorch-fast/
 | `PI05_W4A4_KERNEL` | `v1` | `v2`: pad packed weight rows to `K/8+4` at load and use the v2 INT4 GEMM (bit-exact, −4 ms) |
 | `PI05_W4A4_GLU` | `0` | `1` (needs `v2`): fuse `gelu_tanh(gate)·up` into the gate/up GEMM (−7 ms). Only applied if `act_fn` matches `F.gelu(approximate="tanh")` |
 | `PI05_W4A4_M576` | `0` | `1`: use the 192-row fused GLU tile for the 576-token prefix (needs v2 + GLU). |
+| `PI05_W4A4_FIXED_K` | `0` | `1`: specialize v2 down and Q/O projections at 576 rows, plus the 192-row GLU when enabled. |
 | `PI05_HIP_GRAPH` | `0` | `1`: replay a HIP Graph for batch 1, two cameras, 64 language tokens. Requires compiled fullgraph SnapFlow 1-NFE with `max-autotune-no-cudagraphs`. |
 | `PI05_W4A4_FAST_QUANT` | `0` | `1`: padded transpose FWHT for aligned 576-row activations with K=2048 or 16384. |
 | `PI05_STATIC_COND` | `0` | `1`: precompute fixed-time conditioning for compiled batch-one SnapFlow inference. Rebuild after changing weights. |
