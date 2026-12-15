@@ -188,6 +188,59 @@ def _lang_token_budget() -> int:
         return 0
 
 
+def _install_two_cam_graph(model) -> None:
+    """Capture one fixed 1-NFE input layout; other layouts use the normal compiled path."""
+    import torch
+
+    original = model.sample_actions
+    captured = None
+
+    @torch.no_grad()
+    def _sample(images, img_masks, tokens, masks, noise=None, num_steps=None, **kwargs):
+        nonlocal captured
+        if len(images) != 2 or len(img_masks) != 2 or tokens.shape != (1, 64) or not tokens.is_cuda:
+            return original(images, img_masks, tokens, masks, noise=noise, num_steps=num_steps, **kwargs)
+
+        # Keep random sampling outside capture: warmup must not consume extra draws.
+        if noise is None:
+            noise = model.sample_noise((1, model.config.chunk_size, model.config.max_action_dim), tokens.device)
+        inputs = (*images, *img_masks, tokens, masks, noise)
+        stream = torch.cuda.current_stream(tokens.device)
+        signature = (
+            stream,
+            torch.is_inference_mode_enabled(),
+            torch.get_autocast_dtype("cuda"),
+            torch.is_autocast_enabled("cuda"),
+            tuple((x.shape, x.dtype, x.device) for x in inputs),
+        )
+        if captured is None:
+            with torch.cuda.device(tokens.device):
+                static = tuple(x.clone() for x in inputs)
+                args = (list(static[:2]), list(static[2:4]), static[4], static[5])
+                side = torch.cuda.Stream()
+                side.wait_stream(stream)
+                with torch.cuda.stream(side):
+                    for _ in range(3):
+                        model.sample_actions_1step(*args, noise=static[6])
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=side):
+                    output = model.sample_actions_1step(*args, noise=static[6])
+                captured = signature, static, graph, output
+                print("rocm-opt: HIP graph captured (2 cameras, 64 language tokens)", flush=True)
+        else:
+            key, static, graph, output = captured
+            if signature != key:
+                return original(images, img_masks, tokens, masks, noise=noise, num_steps=num_steps, **kwargs)
+            for dst, src in zip(static, inputs, strict=True):
+                dst.copy_(src)
+
+        graph.replay()
+        # LeRobot queues views of the returned chunk across subsequent replays.
+        return output.clone()
+
+    model.sample_actions = _sample
+
+
 def install_lang_token_trim(model) -> bool:
     """Drop trailing padded language tokens to a fixed bucket before the compiled call.
 
@@ -266,6 +319,7 @@ def apply_rocm_pi05_optimizations(policy: Any, *, compile_model: bool | None = N
 
     if compile_model is None:
         compile_model = os.environ.get("PI05_COMPILE", "1") != "0"
+    graph_ready = False
     if compile_model and torch.cuda.is_available():
         from pi05_fast.rocm_antialias import enable_antialias
 
@@ -294,6 +348,7 @@ def apply_rocm_pi05_optimizations(policy: Any, *, compile_model: bool | None = N
                     return self.sample_actions_1step(images, img_masks, tokens, masks, noise=noise)
 
                 model.sample_actions = types.MethodType(_sample_actions, model)
+                graph_ready = fullgraph and mode == "max-autotune-no-cudagraphs"
             else:
                 model.sample_actions = torch.compile(
                     model.sample_actions, mode=mode, fullgraph=fullgraph
@@ -341,6 +396,10 @@ def apply_rocm_pi05_optimizations(policy: Any, *, compile_model: bool | None = N
         print("rocm-opt: bf16 + batched SigLIP + eager attn (compile off)", flush=True)
 
     install_empty_cam_cache(model)
+    if os.environ.get("PI05_HIP_GRAPH", "0") == "1":
+        if not graph_ready:
+            raise ValueError("PI05_HIP_GRAPH=1 needs fullgraph SnapFlow 1-NFE with max-autotune-no-cudagraphs")
+        _install_two_cam_graph(model)
     install_lang_token_trim(model)
 
     if torch.cuda.is_available():

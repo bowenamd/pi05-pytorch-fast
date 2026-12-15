@@ -3,6 +3,7 @@
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/env.h>
 #include <hip/hip_runtime.h>
 
 typedef int int2v __attribute__((ext_vector_type(2)));
@@ -104,7 +105,7 @@ __device__ __forceinline__ float gelu_tanh(float x) {
 }
 
 // GLU=true: B = gate, B2 = up (same shape); C = fp16(gelu_tanh(fp16 gate) * fp16 up).
-template <int TBM, int TBN, int TBK, int WGM, int WGN, bool GLU>
+template <int TBM, int TBN, int TBK, int WGM, int WGN, bool GLU, bool FullTiles = false>
 __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
     const int* __restrict__ A, const int* __restrict__ B, const int* __restrict__ B2,
     _Float16* __restrict__ C, const float* __restrict__ sa, int M, int N, int K, int LDB) {
@@ -128,13 +129,13 @@ __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
 #pragma unroll
     for (int i = 0; i < LA; i++) {
       const int x = tid + i * NT, r = x / CPR, c = x % CPR, gr = bm + r;
-      ra[i] = (x < TBM * CPR && gr < M) ? *(const int4v*)(A + (unsigned)(gr * KWT + kw0 + c * 4)) : int4v{};
+      ra[i] = (x < TBM * CPR && (FullTiles || gr < M)) ? *(const int4v*)(A + (unsigned)(gr * KWT + kw0 + c * 4)) : int4v{};
     }
 #pragma unroll
     for (int i = 0; i < LB; i++) {
       const int x = tid + i * NT, r = x / CPR, c = x % CPR, gc = bn + r % TBN;
       const int* src = (GLU && r >= TBN) ? B2 : B;
-      rb[i] = (x < NB * TBN * CPR && gc < N) ? *(const int4v*)(src + (unsigned)(gc * LDB + kw0 + c * 4)) : int4v{};
+      rb[i] = (x < NB * TBN * CPR && (FullTiles || gc < N)) ? *(const int4v*)(src + (unsigned)(gc * LDB + kw0 + c * 4)) : int4v{};
     }
   };
   auto sstore = [&](int b) {
@@ -202,12 +203,12 @@ __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
 #pragma unroll
       for (int t = 0; t < 2; t++) {
         const int col = bn + wn * WTN + (np + t) * 16 + lane;
-        const float scw = col < N ? __int_as_float(B[col * LDB + KWT]) : 0.f;
-        const float scu = (GLU && col < N) ? __int_as_float(B2[col * LDB + KWT]) : 0.f;
+        const float scw = (FullTiles || col < N) ? __int_as_float(B[col * LDB + KWT]) : 0.f;
+        const float scu = (GLU && (FullTiles || col < N)) ? __int_as_float(B2[col * LDB + KWT]) : 0.f;
 #pragma unroll
         for (int e = 0; e < 8; e++) {
           const int rr = 2 * e + lid / 16, gr = bm + r0 + rr;
-          const float sav = gr < M ? sa[gr] : 0.f;
+          const float sav = (FullTiles || gr < M) ? sa[gr] : 0.f;
           const _Float16 g16 = (_Float16)((float)acc[0][mi][np + t][e] * sav * scw);
           if constexpr (GLU) {
             const _Float16 u16 = (_Float16)((float)acc[NB - 1][mi][np + t][e] * sav * scu);
@@ -222,7 +223,7 @@ __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
       for (int j = 0; j < 2; j++) {
         const int idx = lid + j * 32, rr = idx / 4, cc = (idx % 4) * 8;
         const int gr = bm + r0 + rr, gcol = bn + wn * WTN + np * 16 + cc;
-        if (gr < M && gcol < N) *(int4v*)(C + gr * N + gcol) = *(const int4v*)(st + rr * 32 + cc);
+        if (FullTiles || (gr < M && gcol < N)) *(int4v*)(C + gr * N + gcol) = *(const int4v*)(st + rr * 32 + cc);
       }
       __syncthreads();
     }
@@ -543,11 +544,19 @@ static torch::Tensor int4_gemm_glu(torch::Tensor x, torch::Tensor wg, torch::Ten
   auto y = torch::empty({qx.M, (long)N}, torch::TensorOptions().dtype(torch::kHalf).device(qx.x2.device()));
   const c10::cuda::CUDAGuard guard(qx.x2.device());
   hipStream_t stream = at::cuda::getCurrentCUDAStream();
-  dim3 grid(N / 64, (M + 127) / 128);
-  gemm_iu4_v2<128, 64, 64, 4, 2, true><<<grid, 256, 0, stream>>>(
-      qx.q.data_ptr<int>(), wg.data_ptr<int>(), wu.data_ptr<int>(),
-      reinterpret_cast<_Float16*>(y.data_ptr<at::Half>()), qx.sa.data_ptr<float>(),
-      M, N, K, static_cast<int>(wg.stride(0)));
+  const auto launch = [&]<int Rows, bool FullTiles>() {
+    dim3 grid(N / 64, (M + Rows - 1) / Rows);
+    gemm_iu4_v2<Rows, 64, 64, 4, 2, true, FullTiles><<<grid, 256, 0, stream>>>(
+        qx.q.data_ptr<int>(), wg.data_ptr<int>(), wu.data_ptr<int>(),
+        reinterpret_cast<_Float16*>(y.data_ptr<at::Half>()), qx.sa.data_ptr<float>(),
+        M, N, K, static_cast<int>(wg.stride(0)));
+  };
+  // 2 x 256 image tokens + 64 language tokens: three full tiles instead of five with a half tail.
+  if (M == 576 && N == 16384 && K == 2048 && c10::utils::check_env("PI05_W4A4_M576").value_or(false)) {
+    launch.operator()<192, true>();
+  } else {
+    launch.operator()<128, false>();
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   auto yshape = qx.x2.sizes().vec();
   yshape.back() = N;

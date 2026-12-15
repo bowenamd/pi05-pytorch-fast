@@ -222,6 +222,36 @@ When the empty camera is masked out (as LeRobot does), dropping its slot does no
 the computation: eager bf16 actions match the 3-slot path at cos 0.99983 (bf16 rounding).
 With W4A4 the two paths reach cos 0.986, the usual W4A4 amplification of small differences.
 
+#### Two-camera GLU and HIP Graph (opt-in)
+
+```bash
+source env.sh
+PI05_BENCH_CAMS=2 PI05_LANG_TOKENS=64 PI05_CACHE_EMPTY_CAM=1 \
+    PI05_W4A4_KERNEL=v2 PI05_W4A4_GLU=1 PI05_W4A4_M576=1 PI05_HIP_GRAPH=1 \
+    PI05_BENCH_ITERS=100 python scripts/bench_latency.py
+```
+
+On 8060S with GPU performance level `auto` (2026-12-15), 60 interleaved, synchronized
+`sample_actions` calls per configuration, including noise generation and language trim:
+
+| Configuration | P10 | Median | P90 |
+|---|---:|---:|---:|
+| Two cameras, 64 language tokens, v2 + GLU | 67.94 ms | 72.22 ms | 72.92 ms |
+| + `PI05_W4A4_M576=1` | 65.45 ms | 70.05 ms | 71.02 ms |
+| + `PI05_HIP_GRAPH=1` | 64.64 ms | **69.22 ms** | 69.79 ms |
+
+Compare within the run: a separate 100-call run of the command above measured 65.73 ms.
+The optimized and baseline two-camera action tensors matched exactly on 83 recorded
+LIBERO inputs with fixed noise in the same process. This is not a rollout success rate.
+
+The fused GLU covers 576 rows with three 192-row tiles rather than five 128-row tiles.
+Only the `M=576, N=16384, K=2048` fused v2 kernel changes. HIP Graph captures the
+compiled 1-NFE call after trimming. It copies fresh inputs and noise into fixed buffers
+and returns an independent output on every replay. Look for `HIP graph captured` at
+warmup. Use a single caller with fixed model weights. Three camera slots, long prompts
+falling back to 200 tokens, and other input signatures use normal compiled inference.
+The graph switch targets `sample_actions`, not the direct 1-step calls in the AOTI bench.
+
 ### AOTInductor (`.so`) vs. torch.compile
 
 ```bash
@@ -492,6 +522,8 @@ pi05-pytorch-fast/
 | `PI05_W4A4_FUSE_QUANT` | `1` | Shared QKV / gate-up quant |
 | `PI05_W4A4_KERNEL` | `v1` | `v2`: pad packed weight rows to `K/8+4` at load and use the v2 INT4 GEMM (bit-exact, −4 ms) |
 | `PI05_W4A4_GLU` | `0` | `1` (needs `v2`): fuse `gelu_tanh(gate)·up` into the gate/up GEMM (−7 ms). Only applied if `act_fn` matches `F.gelu(approximate="tanh")` |
+| `PI05_W4A4_M576` | `0` | `1`: use the 192-row fused GLU tile for the 576-token prefix (needs v2 + GLU). |
+| `PI05_HIP_GRAPH` | `0` | `1`: replay a HIP Graph for batch 1, two cameras, 64 language tokens. Requires compiled fullgraph SnapFlow 1-NFE with `max-autotune-no-cudagraphs`. |
 | `PYTORCH_TUNABLEOP_ENABLED` / `_TUNING` / `_FILENAME` | `1` / `0` / `$ROOT/configs/tunableop/gfx1151_fast%d.csv` | Reuse tuned GEMM selections (−3 ms); `TUNING=1` re-tunes |
 | `PI05_INDUCTOR_GEMM_BACKENDS` | `ATEN` | Inductor GEMM backend. ROCm 10.1 disables the origami heuristic, so Inductor mis-ranks triton over hipBLASLt; `ATEN` is ~2% faster. Set empty to restore triton autotune |
 | `PI05_LANG_TOKENS` | unset (off) | Trim trailing **padded** language tokens to this bucket (prefix = 576 + N). Real tokens are never dropped: if the prompt does not fit, the full 200 are used and a warning is printed. `64` → prefix 640 = exactly 5 `gemm_iu4` `BM=128` tiles (−14% E2E, LIBERO-10 still 20/20) |
