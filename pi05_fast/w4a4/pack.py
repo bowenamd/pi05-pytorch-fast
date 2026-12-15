@@ -81,6 +81,15 @@ def pad_packed_rows(packed: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def tile_glu_weight(packed: torch.Tensor) -> torch.Tensor:
+    """Group 64x64 INT4 tiles by output block, followed by its 64 scale words."""
+    if packed.shape != (16384, 260) or packed.dtype != torch.int32:
+        raise ValueError("expected v2 GLU weight: int32 [16384, 260]")
+    tiles = packed[:, :256].reshape(256, 64, 32, 8).transpose(1, 2)
+    scales = packed[:, 256].reshape(256, 1, 64)
+    return torch.cat((tiles.reshape(256, 256, 64), scales), dim=1)
+
+
 def unpack_linear_weight(packed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Return (q [N,K], scale [N], K)."""
     n, row = packed.shape

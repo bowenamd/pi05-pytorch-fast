@@ -324,6 +324,45 @@ Median paired saving: **1.32 ms**. The standalone command measured **62.20 ms**
 no model accuracy evaluation was run for this change. Fixed K does not require
 the experimental `PI05_STATIC_COND` flag used in these timings.
 
+#### SigLIP attention and tiled GLU weights
+
+```bash
+source env.sh
+PI05_BENCH_CAMS=2 PI05_LANG_TOKENS=64 PI05_CACHE_EMPTY_CAM=1 \
+    PI05_W4A4_KERNEL=v2 PI05_W4A4_GLU=1 PI05_W4A4_M576=1 PI05_HIP_GRAPH=1 \
+    PI05_W4A4_FAST_QUANT=1 PI05_STATIC_COND=1 PI05_W4A4_FIXED_K=1 \
+    PI05_SIGLIP_ATTN=1 PI05_W4A4_GLU_TILES=1 PI05_BENCH_ITERS=100 \
+    python scripts/bench_latency.py
+```
+
+On 8060S (`auto`, 2026-12-15), 96 synchronized synthetic calls per configuration
+with separate HIP Graphs, rotating through all six execution orders:
+
+| Configuration | P10 | Median | P90 |
+|---|---:|---:|---:|
+| Previous fixed-K configuration | 61.72 ms | 65.68 ms | 66.08 ms |
+| + `PI05_SIGLIP_ATTN=1` | 60.85 ms | 64.72 ms | 65.17 ms |
+| + `PI05_W4A4_GLU_TILES=1` | 60.23 ms | **64.12 ms** | 64.53 ms |
+
+The median paired saving was **1.53 ms** overall. The standalone command measured
+**60.69 ms** (P10 60.35, P90 64.29). Neither run establishes sub-60 ms latency.
+
+* The experimental Triton kernel splits SigLIP's 72-wide heads into 64 + 8,
+  runs online softmax, and reads fused QKV views directly. It targets unmasked,
+  noncausal BF16 inference with two images, 16 heads and 256 tokens per image.
+  Other inputs use SDPA. The floating-point reduction order changes.
+* The full configuration above passed **10/10** in a two-camera LIBERO-10 smoke
+  test (seed 0, one episode per task, 10 actions per chunk). The test removed
+  the masked third camera slot before inference. This small run does not establish
+  accuracy equivalence or cover the second episode of task 6 from the earlier test.
+* Tiled GLU prearranges the v2 gate/up weights once at load time, grouping
+  64x64 INT4 tiles and scales by output block. It selects a specialized kernel
+  for the 576-row prefix. The original buffers remain available for other row
+  counts, at a cost of about 578 MiB extra for 18 layers. Use fixed weights;
+  reload after changing the pack. No change to the on-disk checkpoint is needed.
+* Both switches are independent and off by default. Set them before loading the
+  model. The AOTI benchmark uses separate default package names for these graphs.
+
 ### AOTInductor (`.so`) vs. torch.compile
 
 ```bash
@@ -596,6 +635,8 @@ pi05-pytorch-fast/
 | `PI05_W4A4_GLU` | `0` | `1` (needs `v2`): fuse `gelu_tanh(gate)·up` into the gate/up GEMM (−7 ms). Only applied if `act_fn` matches `F.gelu(approximate="tanh")` |
 | `PI05_W4A4_M576` | `0` | `1`: use the 192-row fused GLU tile for the 576-token prefix (needs v2 + GLU). |
 | `PI05_W4A4_FIXED_K` | `0` | `1`: specialize v2 down and Q/O projections at 576 rows, plus the 192-row GLU when enabled. |
+| `PI05_W4A4_GLU_TILES` | `0` | `1`: prearrange v2 fused GLU weights at load time for the 576-row prefix. |
+| `PI05_SIGLIP_ATTN` | `0` | `1`: experimental two-image SigLIP BF16 attention kernel (requires SDPA and Triton). |
 | `PI05_HIP_GRAPH` | `0` | `1`: replay a HIP Graph for batch 1, two cameras, 64 language tokens. Requires compiled fullgraph SnapFlow 1-NFE with `max-autotune-no-cudagraphs`. |
 | `PI05_W4A4_FAST_QUANT` | `0` | `1`: padded transpose FWHT for aligned 576-row activations with K=2048 or 16384. |
 | `PI05_STATIC_COND` | `0` | `1`: precompute fixed-time conditioning for compiled batch-one SnapFlow inference. Rebuild after changing weights. |

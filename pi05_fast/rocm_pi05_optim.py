@@ -303,6 +303,10 @@ def apply_rocm_pi05_optimizations(policy: Any, *, compile_model: bool | None = N
         )
 
     pal = model.paligemma_with_expert.paligemma
+    if os.environ.get("PI05_SIGLIP_ATTN") == "1":
+        from pi05_fast.siglip_attention import install_siglip_attention
+
+        install_siglip_attention(pal.model.vision_tower)
     lm = pal.model.language_model if hasattr(pal, "model") else pal.language_model
     lm.config._attn_implementation = "eager"  # noqa: SLF001
     model.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001

@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from pi05_fast.w4a4.linear import W4A4Linear
-from pi05_fast.w4a4.pack import should_rotate
+from pi05_fast.w4a4.pack import should_rotate, tile_glu_weight
 
 # Prefix language-model GEMMs only (SigLIP / expert / embeddings stay fp).
 DEFAULT_NAME_PREFIXES = (
@@ -101,7 +101,9 @@ def _fused_mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     from pi05_fast.w4a4.extension import int4_gemm, int4_gemm2, int4_gemm_glu
 
     xf = _as_fp16_contig(x)
-    if getattr(self, "_w4a4_glu", False):
+    if hasattr(self, "_gate_tiles") and xf.shape[-1] == 2048 and xf.numel() == 576 * 2048:
+        h = int4_gemm_glu(xf, self._gate_tiles, self._up_tiles)
+    elif getattr(self, "_w4a4_glu", False):
         h = int4_gemm_glu(xf, self.gate_proj.packed, self.up_proj.packed)
     else:
         gate, up = int4_gemm2(xf, self.gate_proj.packed, self.up_proj.packed)
@@ -199,6 +201,13 @@ def fuse_shared_activation_quant(model: nn.Module) -> int:
         )
         if all(isinstance(p, W4A4Linear) for p in gate_up) and hasattr(mod, "act_fn"):
             mod._w4a4_glu = _glu_fusable(mod)
+            if (
+                mod._w4a4_glu
+                and mod.gate_proj.packed.shape == (16384, 260)
+                and os.environ.get("PI05_W4A4_GLU_TILES") == "1"
+            ):
+                mod.register_buffer("_gate_tiles", tile_glu_weight(mod.gate_proj.packed), persistent=False)
+                mod.register_buffer("_up_tiles", tile_glu_weight(mod.up_proj.packed), persistent=False)
             mod.forward = types.MethodType(_fused_mlp_forward, mod)
             n += 1
     return n

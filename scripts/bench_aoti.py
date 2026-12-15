@@ -46,7 +46,9 @@ def _default_package(n_cams: int, n_tok: int) -> Path:
     glu = "glu" if os.environ.get("PI05_W4A4_GLU", "0") != "0" else "noglu"
     cache_cam = "cachecam" if os.environ.get("PI05_CACHE_EMPTY_CAM", "0") != "0" else "nocache"
     cond = "_staticcond" if os.environ.get("PI05_STATIC_COND") == "1" else ""
-    return cache / f"pi05_{n_cams}cam_{n_tok}tok_{w4}_{kern}_{glu}_{cache_cam}{cond}.pt2"
+    vision = "_siglipattn" if os.environ.get("PI05_SIGLIP_ATTN") == "1" else ""
+    tiles = "_glutiles" if os.environ.get("PI05_W4A4_GLU_TILES") == "1" else ""
+    return cache / f"pi05_{n_cams}cam_{n_tok}tok_{w4}_{kern}_{glu}_{cache_cam}{cond}{vision}{tiles}.pt2"
 
 
 def main() -> None:

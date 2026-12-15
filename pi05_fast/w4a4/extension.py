@@ -120,6 +120,8 @@ def _register_custom_op() -> None:
 
     @_int4_gemm_glu.register_fake
     def _int4_gemm_glu_fake(x: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor) -> torch.Tensor:
+        if wg.ndim == 3:
+            return x.new_empty((*x.shape[:-1], wg.shape[0] * 64))
         return _fake_out(x, wg)
 
     _op_registered = True
@@ -140,7 +142,7 @@ def int4_gemm2(
 
 
 def int4_gemm_glu(x: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor) -> torch.Tensor:
-    """fp16 gelu_tanh(x @ Wg^T) * (x @ Wu^T); needs padded (K/8+4) v2 weights."""
+    """fp16 gelu_tanh(x @ Wg^T) * (x @ Wu^T); padded v2 or tiled 3D weights."""
     return torch.ops.pi05_w4a4.int4_gemm_glu(x, wg, wu)
 
 

@@ -8,6 +8,7 @@ import torch
 from pi05_fast.rocm_pi05_optim import _install_two_cam_graph, install_lang_token_trim
 from pi05_fast.snapflow_pi05 import _resolve_snapflow_pi05_class
 from pi05_fast.w4a4.extension import int4_gemm, int4_gemm_glu
+from pi05_fast.w4a4.pack import tile_glu_weight
 
 
 pytestmark = pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="needs ROCm")
@@ -68,6 +69,32 @@ def test_glu_576_matches_generic_kernel(monkeypatch):
     assert torch.equal(int4_gemm_glu(x, *weights), reference)
     monkeypatch.setenv("PI05_W4A4_FIXED_K", "1")
     assert torch.equal(int4_gemm_glu(x, *weights), reference)
+    tiled = [tile_glu_weight(weight) for weight in weights]
+    assert torch.equal(int4_gemm_glu(x.unsqueeze(0), *tiled), reference.unsqueeze(0))
+    with pytest.raises(RuntimeError, match="tiled GLU"):
+        int4_gemm_glu(x[:-1], *tiled)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@torch.no_grad()
+def test_siglip_attention_preserves_camera_and_head_layout(packed):
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1151"):
+        pytest.skip("needs gfx1151 WMMA")
+    from pi05_fast.siglip_attention import _vision_attention
+
+    shape = (2, 256, 3, 16, 72) if packed else (3, 2, 256, 16, 72)
+    qkv = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    q, k, v = [t.transpose(1, 2) for t in qkv.unbind(2 if packed else 0)]
+    module = SimpleNamespace(training=False)
+    result, _ = _vision_attention(module, q, k, v, None, is_causal=False, scaling=72**-0.5, dropout=0.0)
+    expected = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float())
+    assert result.is_contiguous() and result.dtype == torch.bfloat16
+    torch.testing.assert_close(result.float(), expected.transpose(1, 2), rtol=0.01, atol=0.003)
+
+    mask = torch.arange(256, device="cuda")[None, None, None, :] < 128
+    masked, _ = _vision_attention(module, q, k, v, mask, is_causal=False, scaling=72**-0.5, dropout=0.0)
+    reference = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    torch.testing.assert_close(masked, reference.transpose(1, 2))
 
 
 @pytest.mark.parametrize("k", [2048, 16384])

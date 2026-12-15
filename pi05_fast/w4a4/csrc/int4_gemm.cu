@@ -106,21 +106,22 @@ __device__ __forceinline__ float gelu_tanh(float x) {
 
 // GLU=true: B = gate, B2 = up (same shape); C = fp16(gelu_tanh(fp16 gate) * fp16 up).
 template <int TBM, int TBN, int TBK, int WGM, int WGN, bool GLU, bool FullTiles = false,
-          int FixedK = 0>
+          int FixedK = 0, bool TiledGLU = false>
 __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
     const int* __restrict__ A, const int* __restrict__ B, const int* __restrict__ B2,
     _Float16* __restrict__ C, const float* __restrict__ sa, int M, int N, int K, int LDB) {
   constexpr int NT = WGM * WGN * 32;
   constexpr int KW = TBK / 8;
   constexpr int CPR = KW / 4;
-  constexpr bool Swizzle = FixedK && !GLU;
+  static_assert(!TiledGLU || (GLU && FullTiles && TBN == 64 && TBK == 64 && FixedK == 2048));
+  constexpr bool Swizzle = (FixedK && !GLU) || TiledGLU;
   constexpr int LD4 = CPR + (Swizzle ? 0 : 1);
   auto lds_offset = [](int row, int col) {
     // Swizzle each group of eight int4v vectors instead of padding rows.
     // Two double-buffered 32 KiB down projection workgroups fit in 64 KiB LDS.
     if constexpr (Swizzle) {
-      static_assert(CPR == 4);
-      col ^= (row / 2) % 4;
+      static_assert(CPR == 4 || CPR == 2);
+      col ^= (row / (8 / CPR)) % CPR;
     }
     return row * LD4 + col;
   };
@@ -146,7 +147,9 @@ __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
     for (int i = 0; i < LB; i++) {
       const int x = tid + i * NT, r = x / CPR, c = x % CPR, gc = bn + r % TBN;
       const int* src = (GLU && r >= TBN) ? B2 : B;
-      rb[i] = (x < NB * TBN * CPR && (FullTiles || gc < N)) ? *(const int4v*)(src + (unsigned)(gc * LDB + kw0 + c * 4)) : int4v{};
+      const int offset = TiledGLU ? bn * (KWT + 1) + kw0 * TBN + (r % TBN) * KW + c * 4
+                                  : gc * LDB + kw0 + c * 4;
+      rb[i] = (x < NB * TBN * CPR && (FullTiles || gc < N)) ? *(const int4v*)(src + (unsigned)offset) : int4v{};
     }
   };
   auto sstore = [&](int b) {
@@ -215,8 +218,9 @@ __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
 #pragma unroll
       for (int t = 0; t < 2; t++) {
         const int col = bn + wn * WTN + (np + t) * 16 + lane;
-        const float scw = (FullTiles || col < N) ? __int_as_float(B[col * LDB + KWT]) : 0.f;
-        const float scu = (GLU && (FullTiles || col < N)) ? __int_as_float(B2[col * LDB + KWT]) : 0.f;
+        const int scale = TiledGLU ? bn * (KWT + 1) + TBN * KWT + col - bn : col * LDB + KWT;
+        const float scw = (FullTiles || col < N) ? __int_as_float(B[scale]) : 0.f;
+        const float scu = (GLU && (FullTiles || col < N)) ? __int_as_float(B2[scale]) : 0.f;
 #pragma unroll
         for (int e = 0; e < 8; e++) {
           const int rr = 2 * e + lid / 16, gr = bm + r0 + rr;
@@ -224,12 +228,17 @@ __global__ __launch_bounds__(WGM * WGN * 32) void gemm_iu4_v2(
           const _Float16 g16 = (_Float16)((float)acc[0][mi][np + t][e] * sav * scw);
           if constexpr (GLU) {
             const _Float16 u16 = (_Float16)((float)acc[NB - 1][mi][np + t][e] * sav * scu);
-            st[rr * 32 + t * 16 + lane] = (_Float16)(gelu_tanh((float)g16) * (float)u16);
+            const _Float16 result = (_Float16)(gelu_tanh((float)g16) * (float)u16);
+            if constexpr (TiledGLU)
+              C[gr * N + col] = result;
+            else
+              st[rr * 32 + t * 16 + lane] = result;
           } else {
             st[rr * 32 + t * 16 + lane] = g16;
           }
         }
       }
+      if constexpr (TiledGLU) continue;
       __syncthreads();
 #pragma unroll
       for (int j = 0; j < 2; j++) {
@@ -565,24 +574,36 @@ static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> int4_gemm3(
 
 static torch::Tensor int4_gemm_glu(torch::Tensor x, torch::Tensor wg, torch::Tensor wu) {
   auto qx = quantize_x(x);
-  const int K = qx.K, M = static_cast<int>(qx.M), N = static_cast<int>(wg.size(0));
-  check_packed(wg, K, "gate W");
-  check_packed(wu, K, "up W");
-  TORCH_CHECK(wg.size(1) == K / 8 + 4 && wg.sizes() == wu.sizes() && wg.stride(0) == wu.stride(0),
-              "int4_gemm_glu needs padded (K/8+4) gate/up weights of identical layout");
+  const bool tiled = wg.dim() == 3;
+  const int K = qx.K, M = static_cast<int>(qx.M), N = static_cast<int>(wg.size(0)) * (tiled ? 64 : 1);
+  if (tiled) {
+    TORCH_CHECK(M == 576 && K == 2048 && wg.size(0) == 256 && wg.size(1) == 257 && wg.size(2) == 64 &&
+                wg.sizes() == wu.sizes() && wg.is_contiguous() && wu.is_contiguous() &&
+                wg.device() == x.device() && wu.device() == x.device() &&
+                wg.storage_offset() % 4 == 0 && wu.storage_offset() % 4 == 0 &&
+                wg.scalar_type() == torch::kInt32 && wu.scalar_type() == torch::kInt32,
+                "tiled GLU needs [576,2048] activations and aligned contiguous int32 [256,257,64] weights");
+  } else {
+    check_packed(wg, K, "gate W");
+    check_packed(wu, K, "up W");
+    TORCH_CHECK(wg.size(1) == K / 8 + 4 && wg.sizes() == wu.sizes() && wg.stride(0) == wu.stride(0),
+                "int4_gemm_glu needs padded (K/8+4) gate/up weights of identical layout");
+  }
   TORCH_CHECK(N % 64 == 0 && K % 64 == 0, "int4_gemm_glu needs N % 64 == 0");
   auto y = torch::empty({qx.M, (long)N}, torch::TensorOptions().dtype(torch::kHalf).device(qx.x2.device()));
   const c10::cuda::CUDAGuard guard(qx.x2.device());
   hipStream_t stream = at::cuda::getCurrentCUDAStream();
-  const auto launch = [&]<int Rows, bool FullTiles, int FixedK = 0>() {
+  const auto launch = [&]<int Rows, bool FullTiles, int FixedK = 0, bool TiledGLU = false>() {
     dim3 grid(N / 64, (M + Rows - 1) / Rows);
-    gemm_iu4_v2<Rows, 64, 64, 4, 2, true, FullTiles, FixedK><<<grid, 256, 0, stream>>>(
+    gemm_iu4_v2<Rows, 64, 64, 4, 2, true, FullTiles, FixedK, TiledGLU><<<grid, 256, 0, stream>>>(
         qx.q.data_ptr<int>(), wg.data_ptr<int>(), wu.data_ptr<int>(),
         reinterpret_cast<_Float16*>(y.data_ptr<at::Half>()), qx.sa.data_ptr<float>(),
         M, N, K, static_cast<int>(wg.stride(0)));
   };
   // 2 x 256 image tokens + 64 language tokens: three full tiles instead of five with a half tail.
-  if (M == 576 && N == 16384 && K == 2048 && c10::utils::check_env("PI05_W4A4_M576").value_or(false)) {
+  if (tiled) {
+    launch.operator()<192, true, 2048, true>();
+  } else if (M == 576 && N == 16384 && K == 2048 && c10::utils::check_env("PI05_W4A4_M576").value_or(false)) {
     if (c10::utils::check_env("PI05_W4A4_FIXED_K").value_or(false))
       launch.operator()<192, true, 2048>();
     else
