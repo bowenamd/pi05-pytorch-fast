@@ -393,19 +393,32 @@ class AntiAliasStridePass(CustomGraphPass):
         self.bump_bytes = bump_bytes
         self.pad_activation = pad_activation
         self.n_act_padded = 0
+        self.expert_match = None
+        if os.environ.get("PI05_EXPERT_MM") == "1":
+            # Import before FX cache lookup so cached graphs can resolve the custom op.
+            from pi05_fast.expert_mm import is_expert_mm
+
+            self.expert_match = is_expert_mm
 
     # ---- CustomGraphPass API -------------------------------------------------
     def uuid(self):
         # Part of Inductor's FX-graph cache key: bump when behaviour changes.
-        return ("antialias-stride", 3, self.period_bytes, self.bump_bytes,
-                self.pad_activation)
+        key = ("antialias-stride", 3, self.period_bytes, self.bump_bytes, self.pad_activation)
+        return key + ("expert-mm-v2",) if self.expert_match else key
 
     def __call__(self, graph: torch.fx.Graph) -> None:
-        if not self.pad_activation:
+        if not self.pad_activation and not self.expert_match:
             return
+        replaced = 0
         for op, (i1, _) in _MM_OPS.items():
-            for node in graph.find_nodes(op="call_function", target=op):
-                self._maybe_pad_activation(graph, node, node.args[i1], i1)
+            for node in list(graph.find_nodes(op="call_function", target=op)):
+                if self.expert_match and op == aten.mm.default and self.expert_match(node):
+                    node.target = torch.ops.pi05.expert_mm.default
+                    replaced += 1
+                if self.pad_activation:
+                    self._maybe_pad_activation(graph, node, node.args[i1], i1)
+        if replaced:
+            log.info("AntiAliasStridePass: specialized %d expert GEMMs", replaced)
         if self.n_act_padded:
             log.warning("AntiAliasStridePass: padded %d activations",
                         self.n_act_padded)

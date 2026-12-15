@@ -48,7 +48,8 @@ def _default_package(n_cams: int, n_tok: int) -> Path:
     cond = "_staticcond" if os.environ.get("PI05_STATIC_COND") == "1" else ""
     vision = "_siglipattn" if os.environ.get("PI05_SIGLIP_ATTN") == "1" else ""
     tiles = "_glutiles" if os.environ.get("PI05_W4A4_GLU_TILES") == "1" else ""
-    return cache / f"pi05_{n_cams}cam_{n_tok}tok_{w4}_{kern}_{glu}_{cache_cam}{cond}{vision}{tiles}.pt2"
+    expert = "_expertmm" if os.environ.get("PI05_EXPERT_MM") == "1" else ""
+    return cache / f"pi05_{n_cams}cam_{n_tok}tok_{w4}_{kern}_{glu}_{cache_cam}{cond}{vision}{tiles}{expert}.pt2"
 
 
 def main() -> None:

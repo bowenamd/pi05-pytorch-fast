@@ -110,6 +110,45 @@ def test_fixed_k_projection_matches_generic_kernel(monkeypatch, k):
     assert torch.equal(int4_gemm(x, w), reference)
 
 
+@pytest.mark.parametrize("k,n", [(1024, 2560), (2048, 1024), (1024, 8192), (4096, 1024)])
+def test_expert_projection_with_frozen_strides(k, n):
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1151"):
+        pytest.skip("needs gfx1151")
+    from pi05_fast.expert_mm import _expert_mm
+
+    x = torch.randn(50, k + 64, device="cuda", dtype=torch.bfloat16)[:, :k]
+    if n == 1024:
+        w = torch.randn(n, k + 64, device="cuda", dtype=x.dtype)[:, :k].t()
+    else:
+        w = torch.randn(k, n + (64 if n == 8192 else 0), device="cuda", dtype=x.dtype)[:, :n]
+    result = _expert_mm(x, w)
+    assert result.dtype == torch.bfloat16
+    torch.testing.assert_close(result.float(), x.float() @ w.float(), rtol=0.005, atol=0.005)
+
+
+def test_expert_pass_only_replaces_frozen_action_projections(monkeypatch):
+    from pi05_fast.rocm_antialias import AntiAliasStridePass
+
+    graph = torch.fx.Graph()
+    w = graph.get_attr("weight")
+    w.meta["val"] = torch.empty(1024, 2560, device="cuda", dtype=torch.bfloat16)
+    nodes = []
+    for rows, path in [(50, "gemma_expert"), (49, "gemma_expert"), (50, "language_model")]:
+        x = graph.placeholder(f"x{len(nodes)}")
+        x.meta["val"] = torch.empty(rows, 1024, device="cuda", dtype=torch.bfloat16)
+        x.meta["nn_module_stack"] = {"q": (f"root.{path}.model.layers.0.self_attn.q_proj", torch.nn.Linear)}
+        nodes.append(graph.call_function(torch.ops.aten.mm.default, (x, w)))
+
+    monkeypatch.setenv("PI05_EXPERT_MM", "0")
+    AntiAliasStridePass()(graph)
+    assert all(node.target == torch.ops.aten.mm.default for node in nodes)
+    monkeypatch.setenv("PI05_EXPERT_MM", "1")
+    AntiAliasStridePass(pad_activation=True)(graph)
+    graph.lint()
+    assert nodes[0].target == torch.ops.pi05.expert_mm.default
+    assert all(node.target == torch.ops.aten.mm.default for node in nodes[1:])
+
+
 @pytest.mark.parametrize("k", [2048, 16384])
 def test_fast_quant_matches_reference(monkeypatch, k):
     if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1151"):

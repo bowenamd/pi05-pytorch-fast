@@ -363,6 +363,47 @@ The median paired saving was **1.53 ms** overall. The standalone command measure
 * Both switches are independent and off by default. Set them before loading the
   model. The AOTI benchmark uses separate default package names for these graphs.
 
+#### SigLIP MLP tuning and 50-row action expert GEMMs
+
+```bash
+source env.sh
+PYTORCH_TUNABLEOP_FILENAME="$PWD/configs/tunableop/gfx1151_2cam%d.csv" \
+    PI05_BENCH_CAMS=2 PI05_LANG_TOKENS=64 PI05_CACHE_EMPTY_CAM=1 \
+    PI05_W4A4_KERNEL=v2 PI05_W4A4_GLU=1 PI05_W4A4_M576=1 PI05_HIP_GRAPH=1 \
+    PI05_W4A4_FAST_QUANT=1 PI05_STATIC_COND=1 PI05_W4A4_FIXED_K=1 \
+    PI05_SIGLIP_ATTN=1 PI05_W4A4_GLU_TILES=1 PI05_EXPERT_MM=1 \
+    PI05_BENCH_ITERS=100 python scripts/bench_latency.py
+```
+
+Three separate 100-call synthetic runs on 8060S (`auto`, 2026-12-15) measured
+**58.75 / 59.20 / 59.27 ms** median. P10 was 58.30 / 58.82 / 58.81 ms and P90 was
+62.51 / 62.82 / 62.42 ms. The median crossed 60 ms in these runs, not consistently
+under sustained load. For the incremental savings, compare the 96 interleaved
+calls per variant (all six execution orders, synchronized, separate HIP Graphs):
+
+| Configuration | P10 | Median | P90 |
+|---|---:|---:|---:|
+| SigLIP attention + tiled GLU, default profile | 59.96 ms | 64.05 ms | 64.41 ms |
+| + two-camera TunableOp profile | 59.55 ms | 63.62 ms | 63.86 ms |
+| + `PI05_EXPERT_MM=1` | 58.93 ms | **62.89 ms** | 63.13 ms |
+
+Median paired saving: **1.19 ms**. Both options are independent and opt-in:
+
+* [The alternative profile](configs/tunableop/gfx1151_2cam0.csv) changes only
+  SigLIP's two 512-row BF16 MLP GEMMs. It keeps the GELU and intermediate
+  rounding separate. Set the filename before starting Python. The same shapes
+  occur when a third, empty camera is cached.
+* `PI05_EXPERT_MM=1` specializes the frozen action expert's BF16 QKV, output,
+  gate/up and down projections after Inductor fusion (72 calls over 18 layers).
+  Each Triton block covers all 50 action tokens and a slice of the output
+  columns. Other row counts and unmatched graphs retain the original GEMMs.
+  This option requires compilation and Triton; it does not repack the weights.
+* With both new options enabled, a separate two-camera LIBERO-10 smoke test
+  passed **10/10** (seed 0, one episode per task, 10 actions per chunk).
+  All 252 policy calls excluded the masked third camera. The loaded graph
+  contained 72 expert GEMMs. This small sample does not establish accuracy
+  equivalence; the kernels can change floating-point reduction order.
+
 ### AOTInductor (`.so`) vs. torch.compile
 
 ```bash
@@ -637,6 +678,7 @@ pi05-pytorch-fast/
 | `PI05_W4A4_FIXED_K` | `0` | `1`: specialize v2 down and Q/O projections at 576 rows, plus the 192-row GLU when enabled. |
 | `PI05_W4A4_GLU_TILES` | `0` | `1`: prearrange v2 fused GLU weights at load time for the 576-row prefix. |
 | `PI05_SIGLIP_ATTN` | `0` | `1`: experimental two-image SigLIP BF16 attention kernel (requires SDPA and Triton). |
+| `PI05_EXPERT_MM` | `0` | `1`: specialize compiled 50-row action expert BF16 GEMMs with Triton. |
 | `PI05_HIP_GRAPH` | `0` | `1`: replay a HIP Graph for batch 1, two cameras, 64 language tokens. Requires compiled fullgraph SnapFlow 1-NFE with `max-autotune-no-cudagraphs`. |
 | `PI05_W4A4_FAST_QUANT` | `0` | `1`: padded transpose FWHT for aligned 576-row activations with K=2048 or 16384. |
 | `PI05_STATIC_COND` | `0` | `1`: precompute fixed-time conditioning for compiled batch-one SnapFlow inference. Rebuild after changing weights. |
