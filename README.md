@@ -54,8 +54,7 @@ machine, not a lockfile:
 | Component | Measured environment |
 |---|---|
 | Hardware | AMD Ryzen AI Max+ / Radeon 8060S (`gfx1151`) |
-| Host ROCm | 7.2.4 in `/opt/rocm` |
-| PyTorch in the inference venv | `2.15.0a0+rocm10.1.0a20260822` |
+| PyTorch in the inference venv (ROCm 10.1 nightly) | `2.15.0a0+rocm10.1.0a20260822` |
 | HIP reported by PyTorch | `7.16.26332` |
 | Architecture override | `HSA_OVERRIDE_GFX_VERSION=11.5.1` |
 
@@ -507,9 +506,18 @@ HF_ENDPOINT=https://huggingface.co hf download haojie233/pi05-snapflow-10k \
 
 ## License and provenance
 
+This project's original inference optimization code in [pi05_fast/](pi05_fast/),
+including its HIP and Triton kernels, is licensed under the
+[Apache License, Version 2.0](LICENSE) (`Apache-2.0`). This grant does not
+relicense third-party code or the standalone distillation component.
+
 - The standalone distillation component retains its [BUSL-1.1 license](distill/snapflow/LICENSE)
   and [notices](distill/snapflow/NOTICE.md).
-- The SnapFlow evaluation class is adapted from Reflex VLA (Apache-2.0).
-- The antialias pass comes from AMD rocm-scripts gfx1151 tests.
-- See [download_checkpoints.sh](scripts/download_checkpoints.sh) for the
-  inference checkpoint, teacher, tokenizer and LIBERO sources.
+- The [SnapFlow evaluation class](pi05_fast/snapflow_pi05.py) is adapted from
+  Reflex VLA (Apache-2.0).
+- The [antialias pass](pi05_fast/rocm_antialias.py) and parts of the
+  [ROCm inference hooks](pi05_fast/rocm_pi05_optim.py) come from AMD
+  `rocm-scripts` gfx1151 tests.
+- Dependencies, model weights, tokenizers and datasets retain their respective
+  terms. See [download_checkpoints.sh](scripts/download_checkpoints.sh) for
+  the inference checkpoint, teacher, tokenizer and LIBERO sources.
