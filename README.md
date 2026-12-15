@@ -252,6 +252,47 @@ warmup. Use a single caller with fixed model weights. Three camera slots, long p
 falling back to 200 tokens, and other input signatures use normal compiled inference.
 The graph switch targets `sample_actions`, not the direct 1-step calls in the AOTI bench.
 
+#### Faster activation quantization and fixed 1-NFE conditioning
+
+```bash
+source env.sh
+PI05_BENCH_CAMS=2 PI05_LANG_TOKENS=64 PI05_CACHE_EMPTY_CAM=1 \
+    PI05_W4A4_KERNEL=v2 PI05_W4A4_GLU=1 PI05_W4A4_M576=1 PI05_HIP_GRAPH=1 \
+    PI05_W4A4_FAST_QUANT=1 PI05_STATIC_COND=1 PI05_BENCH_ITERS=100 \
+    python scripts/bench_latency.py
+```
+
+On the same 8060S (`auto`, 2026-12-15), 80 interleaved calls per variant using recorded
+LIBERO inputs with the empty slot removed, including fresh noise and language trim:
+
+| Configuration | P10 | Median | P90 |
+|---|---:|---:|---:|
+| 192-row GLU + HIP Graph | 69.06 ms | 69.41 ms | 69.59 ms |
+| + `PI05_W4A4_FAST_QUANT=1` | 68.44 ms | 68.81 ms | 68.99 ms |
+| + `PI05_STATIC_COND=1` | 67.05 ms | **67.44 ms** | 67.72 ms |
+
+The standalone synthetic command above measured 63.06 ms median (62.69 ms P10,
+67.06 ms P90). Use the interleaved rows, not separate runs, to estimate savings.
+
+* Fast quantization uses two padded LDS transposes for the 2048- and 16384-wide
+  Hadamard transforms at 576 rows. It preserves the fp16 rounding points. All 83
+  fixed-noise two-camera action chunks matched the compiled baseline exactly.
+* Static conditioning caches the batch-one time MLP output, including SnapFlow's
+  target-time MLP, at `t=target_time=1` after loading the weights. Inductor folds
+  the expert's AdaRMS projections into constants. Other batches and direct
+  `denoise_step` calls still compute their own condition. Use fixed weights.
+  The default AOTI filename gets a `_staticcond` suffix for this graph.
+* The cached and uncached eager paths matched exactly on 83 samples, but the
+  compiled graphs did **not**. In the paired run, mean/min action cosine vs the
+  saved fp32 reference (7 action dimensions) was 0.98774/0.91418 for the
+  baseline and 0.98680/0.80997 with both changes. Leave `PI05_STATIC_COND` off
+  if matching the existing compiled actions is required.
+* In a two-camera LIBERO-10 smoke test (seed 0, 2 episodes/task, 10 actions per
+  chunk), the 192-row GLU + HIP Graph baseline passed **20/20**, versus **19/20**
+  with both new flags. The test dropped LeRobot's masked third slot before inference.
+  This small run does not establish a success-rate regression or isolate its cause.
+  Prefer fast quantization alone for output fidelity; static conditioning is experimental.
+
 ### AOTInductor (`.so`) vs. torch.compile
 
 ```bash
@@ -524,6 +565,8 @@ pi05-pytorch-fast/
 | `PI05_W4A4_GLU` | `0` | `1` (needs `v2`): fuse `gelu_tanh(gate)·up` into the gate/up GEMM (−7 ms). Only applied if `act_fn` matches `F.gelu(approximate="tanh")` |
 | `PI05_W4A4_M576` | `0` | `1`: use the 192-row fused GLU tile for the 576-token prefix (needs v2 + GLU). |
 | `PI05_HIP_GRAPH` | `0` | `1`: replay a HIP Graph for batch 1, two cameras, 64 language tokens. Requires compiled fullgraph SnapFlow 1-NFE with `max-autotune-no-cudagraphs`. |
+| `PI05_W4A4_FAST_QUANT` | `0` | `1`: padded transpose FWHT for aligned 576-row activations with K=2048 or 16384. |
+| `PI05_STATIC_COND` | `0` | `1`: precompute fixed-time conditioning for compiled batch-one SnapFlow inference. Rebuild after changing weights. |
 | `PYTORCH_TUNABLEOP_ENABLED` / `_TUNING` / `_FILENAME` | `1` / `0` / `$ROOT/configs/tunableop/gfx1151_fast%d.csv` | Reuse tuned GEMM selections (−3 ms); `TUNING=1` re-tunes |
 | `PI05_INDUCTOR_GEMM_BACKENDS` | `ATEN` | Inductor GEMM backend. ROCm 10.1 disables the origami heuristic, so Inductor mis-ranks triton over hipBLASLt; `ATEN` is ~2% faster. Set empty to restore triton autotune |
 | `PI05_LANG_TOKENS` | unset (off) | Trim trailing **padded** language tokens to this bucket (prefix = 576 + N). Real tokens are never dropped: if the prompt does not fit, the full 200 are used and a warning is printed. `64` → prefix 640 = exactly 5 `gemm_iu4` `BM=128` tiles (−14% E2E, LIBERO-10 still 20/20) |

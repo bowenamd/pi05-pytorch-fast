@@ -69,11 +69,7 @@ def _resolve_snapflow_pi05_class() -> type:
     from pi05_fast.rocm_pi05_optim import clone_kv_cache
 
     class SnapFlowPI05Pytorch(PI05Pytorch):
-        def embed_suffix(self, noisy_actions, timestep, target_time=None):
-            embs = []
-            pad_masks = []
-            att_masks = []
-
+        def _time_condition(self, timestep, target_time):
             time_emb = create_sinusoidal_pos_embedding(
                 timestep,
                 self.action_in_proj.out_features,
@@ -99,19 +95,31 @@ def _resolve_snapflow_pi05_class() -> type:
                 mlp_out = self.target_time_embed_mlp(tt_emb.to(mlp_dtype))
                 time_emb = time_emb + mlp_out.to(suffix_dtype)
 
-            def action_proj_func(noisy_actions):
-                return self.action_in_proj(noisy_actions)
-
-            action_emb = self._apply_checkpoint(action_proj_func, noisy_actions)
-
             def time_mlp_func(time_emb):
                 x = self.time_mlp_in(time_emb)
                 x = F.silu(x)
                 x = self.time_mlp_out(x)
                 return F.silu(x)
 
-            time_emb = self._apply_checkpoint(time_mlp_func, time_emb)
-            adarms_cond = time_emb
+            return self._apply_checkpoint(time_mlp_func, time_emb)
+
+        @torch.no_grad()
+        def cache_1step_condition(self):
+            # A frozen buffer lets Inductor constant-fold the expert's AdaRMS projections.
+            one = torch.ones(1, dtype=torch.float32, device=self.time_mlp_in.weight.device)
+            self.register_buffer("_condition_1step", self._time_condition(one, one), persistent=False)
+
+        def embed_suffix(self, noisy_actions, timestep, target_time=None, *, adarms_cond=None):
+            embs = []
+            pad_masks = []
+            att_masks = []
+
+            def action_proj_func(noisy_actions):
+                return self.action_in_proj(noisy_actions)
+
+            action_emb = self._apply_checkpoint(action_proj_func, noisy_actions)
+            if adarms_cond is None:
+                adarms_cond = self._time_condition(timestep, target_time)
             embs.append(action_emb)
             bsize, action_time_dim = action_emb.shape[:2]
             pad_masks.append(
@@ -131,9 +139,11 @@ def _resolve_snapflow_pi05_class() -> type:
             x_t,
             timestep,
             target_time=None,
+            *,
+            adarms_cond=None,
         ):
             suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
-                x_t, timestep, target_time=target_time
+                x_t, timestep, target_time=target_time, adarms_cond=adarms_cond
             )
             suffix_len = suffix_pad_masks.shape[1]
             batch_size = prefix_pad_masks.shape[0]
@@ -191,6 +201,7 @@ def _resolve_snapflow_pi05_class() -> type:
                 x_t=x_t,
                 timestep=time,
                 target_time=time,
+                adarms_cond=getattr(self, "_condition_1step", None) if bsize == 1 else None,
             )
             return (x_t - v_t).to(noise.dtype)
 

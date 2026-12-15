@@ -319,6 +319,11 @@ def apply_rocm_pi05_optimizations(policy: Any, *, compile_model: bool | None = N
 
     if compile_model is None:
         compile_model = os.environ.get("PI05_COMPILE", "1") != "0"
+    if os.environ.get("PI05_STATIC_COND", "0") == "1":
+        if not (compile_model and torch.cuda.is_available() and hasattr(model, "cache_1step_condition")):
+            raise ValueError("PI05_STATIC_COND=1 requires compiled SnapFlow 1-NFE inference")
+        model.cache_1step_condition()
+        print("rocm-opt: cached SnapFlow conditioning (t=target_time=1, batch 1)", flush=True)
     graph_ready = False
     if compile_model and torch.cuda.is_available():
         from pi05_fast.rocm_antialias import enable_antialias

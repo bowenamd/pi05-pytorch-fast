@@ -288,52 +288,56 @@ __global__ void quant_rot_rb(const _Float16* X, int* Q, float* sc, int M, long R
 typedef _Float16 half8v __attribute__((ext_vector_type(8)));
 typedef int int2q __attribute__((ext_vector_type(2)));
 
-// Bit-exact with quant_rot_rb<16384, 64>: same FWHT stage order and fp16 rounding points,
-// but stages 6..13 run in registers between two LDS transposes instead of 8 LDS passes.
-__global__ __launch_bounds__(256) void quant_rot_16k(const _Float16* __restrict__ X, int* __restrict__ Q,
-                                                     float* __restrict__ sc, int M, long RS) {
-  constexpr int K = 16384;
+// Two LDS transposes keep FWHT butterflies in registers. Pad the row pitch to
+// spread transposed reads across banks without changing the rounding order.
+template <int K, int Pad>
+__global__ __launch_bounds__(K == 2048 ? 64 : 256) void quant_rot_transpose(
+    const _Float16* __restrict__ X, int* __restrict__ Q, float* __restrict__ sc, int M, long RS) {
+  static_assert((K == 2048 || K == 16384) && Pad % 8 == 0);
+  constexpr int R = K == 2048 ? 32 : 64;
+  constexpr int Threads = K / R, Groups = R / 16, Pitch = R + Pad;
   const int row = blockIdx.x;
   if (row >= M) return;
   const int tid = threadIdx.x;
-  __shared__ __attribute__((aligned(16))) _Float16 lds[K];
-  __shared__ float red[256];
-  float v[64];
-  // phase 1: thread owns bits 6..13, registers hold bits 0..5 (fp32, like the R=64 register stages)
-  const half8v* src = reinterpret_cast<const half8v*>(X + row * RS + tid * 64);
+  __shared__ __attribute__((aligned(16))) _Float16 lds[Threads][Pitch];
+  __shared__ float red[Threads];
+  float v[R];
+  // The reference quant_rot_rb rounds after 8 values for K=2048, 64 for K=16384.
+  const half8v* src = reinterpret_cast<const half8v*>(X + row * RS + tid * R);
 #pragma unroll
-  for (int i = 0; i < 8; i++) {
+  for (int i = 0; i < R / 8; i++) {
     const half8v h = src[i];
 #pragma unroll
     for (int j = 0; j < 8; j++) v[i * 8 + j] = (float)h[j];
   }
 #pragma unroll
-  for (int len = 1; len < 64; len <<= 1)
+  for (int len = 1; len < R; len <<= 1)
 #pragma unroll
-    for (int i = 0; i < 64; i += 2 * len)
+    for (int i = 0; i < R; i += 2 * len)
 #pragma unroll
       for (int j = i; j < i + len; j++) {
         const float a = v[j], b = v[j + len];
-        v[j] = a + b;
-        v[j + len] = a - b;
+        const bool round_half = K == 2048 && len >= 4;
+        v[j] = round_half ? (float)(_Float16)(a + b) : a + b;
+        v[j + len] = round_half ? (float)(_Float16)(a - b) : a - b;
       }
-  half8v* dst = reinterpret_cast<half8v*>(lds + tid * 64);
+  half8v* dst = reinterpret_cast<half8v*>(lds[tid]);
 #pragma unroll
-  for (int i = 0; i < 8; i++) {
+  for (int i = 0; i < R / 8; i++) {
     half8v h;
 #pragma unroll
     for (int j = 0; j < 8; j++) h[j] = (_Float16)v[i * 8 + j];
     dst[i] = h;
   }
   __syncthreads();
-  // phase 2: thread owns bits 0..5 and 12..13, registers hold bits 6..11 (fp16 rounding per stage)
-  const int base = ((tid >> 6) << 12) | (tid & 63);
+  // Each thread transforms one column of its R x R tile.
+  const int base = tid / R * R;
 #pragma unroll
-  for (int j = 0; j < 64; j++) v[j] = (float)lds[base + (j << 6)];
+  for (int j = 0; j < R; j++) v[j] = (float)lds[base + j][tid % R];
 #pragma unroll
-  for (int len = 1; len < 64; len <<= 1)
+  for (int len = 1; len < R; len <<= 1)
 #pragma unroll
-    for (int i = 0; i < 64; i += 2 * len)
+    for (int i = 0; i < R; i += 2 * len)
 #pragma unroll
       for (int j = i; j < i + len; j++) {
         const float a = v[j], b = v[j + len];
@@ -341,21 +345,22 @@ __global__ __launch_bounds__(256) void quant_rot_16k(const _Float16* __restrict_
         v[j + len] = (float)(_Float16)(a - b);
       }
 #pragma unroll
-  for (int j = 0; j < 64; j++) lds[base + (j << 6)] = (_Float16)v[j];
+  for (int j = 0; j < R; j++) lds[base + j][tid % R] = (_Float16)v[j];
   __syncthreads();
-  // phase 3: thread owns bits 4..11, registers hold bits 0..3 (16 consecutive) x bits 12..13
+  // Finish across tiles, handling 16 consecutive values per tile per thread.
 #pragma unroll
-  for (int g = 0; g < 4; g++)
+  for (int g = 0; g < Groups; g++)
 #pragma unroll
     for (int i = 0; i < 2; i++) {
-      const half8v h = *reinterpret_cast<const half8v*>(lds + (g << 12) + (tid << 4) + i * 8);
+      const half8v h = *reinterpret_cast<const half8v*>(
+          lds[g * R + tid / Groups] + (tid % Groups) * 16 + i * 8);
 #pragma unroll
       for (int j = 0; j < 8; j++) v[g * 16 + i * 8 + j] = (float)h[j];
     }
 #pragma unroll
-  for (int len = 16; len < 64; len <<= 1)
+  for (int len = 16; len < R; len <<= 1)
 #pragma unroll
-    for (int i = 0; i < 64; i += 2 * len)
+    for (int i = 0; i < R; i += 2 * len)
 #pragma unroll
       for (int j = i; j < i + len; j++) {
         const float a = v[j], b = v[j + len];
@@ -364,17 +369,17 @@ __global__ __launch_bounds__(256) void quant_rot_16k(const _Float16* __restrict_
       }
   float m = 0;
 #pragma unroll
-  for (int j = 0; j < 64; j++) m = fmaxf(m, fabsf(v[j]));
+  for (int j = 0; j < R; j++) m = fmaxf(m, fabsf(v[j]));
   red[tid] = m;
   __syncthreads();
-  for (int s = 128; s; s >>= 1) {
+  for (int s = Threads / 2; s; s >>= 1) {
     if (tid < s) red[tid] = fmaxf(red[tid], red[tid + s]);
     __syncthreads();
   }
   const float sdiv = red[0] / 7.f + 1e-12f;
   if (tid == 0) sc[row] = sdiv * rsqrtf((float)K);
 #pragma unroll
-  for (int g = 0; g < 4; g++) {
+  for (int g = 0; g < Groups; g++) {
     int2q w2;
 #pragma unroll
     for (int w = 0; w < 2; w++) {
@@ -387,7 +392,7 @@ __global__ __launch_bounds__(256) void quant_rot_16k(const _Float16* __restrict_
       }
       w2[w] = pk;
     }
-    *reinterpret_cast<int2q*>(Q + row * (K / 8) + (g << 9) + (tid << 1)) = w2;
+    *reinterpret_cast<int2q*>(Q + row * (K / 8) + (g * Threads + tid) * 2) = w2;
   }
 }
 
@@ -458,8 +463,14 @@ static QuantizedX quantize_x(torch::Tensor x) {
   int* qp = qx.q.data_ptr<int>();
   float* sap = qx.sa.data_ptr<float>();
 
-  if (K == 16384 && reinterpret_cast<uintptr_t>(xp) % 16 == 0) {
-    quant_rot_16k<<<static_cast<int>(qx.M), TPB, 0, stream>>>(xp, qp, sap, static_cast<int>(qx.M), K);
+  const bool aligned = reinterpret_cast<uintptr_t>(xp) % 16 == 0;
+  const bool fast = aligned && qx.M == 576 && c10::utils::check_env("PI05_W4A4_FAST_QUANT").value_or(false);
+  if (fast && K == 2048) {
+    quant_rot_transpose<2048, 8><<<576, 64, 0, stream>>>(xp, qp, sap, 576, K);
+  } else if (fast && K == 16384) {
+    quant_rot_transpose<16384, 8><<<576, TPB, 0, stream>>>(xp, qp, sap, 576, K);
+  } else if (K == 16384 && aligned) {
+    quant_rot_transpose<16384, 0><<<static_cast<int>(qx.M), TPB, 0, stream>>>(xp, qp, sap, static_cast<int>(qx.M), K);
   } else if (K == 16384)
     quant_rot_rb<16384, 64><<<static_cast<int>(qx.M), TPB, 0, stream>>>(xp, qp, sap, static_cast<int>(qx.M), K);
   else if (K == 2048)

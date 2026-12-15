@@ -6,7 +6,8 @@ import pytest
 import torch
 
 from pi05_fast.rocm_pi05_optim import _install_two_cam_graph, install_lang_token_trim
-from pi05_fast.w4a4.extension import int4_gemm_glu
+from pi05_fast.snapflow_pi05 import _resolve_snapflow_pi05_class
+from pi05_fast.w4a4.extension import int4_gemm, int4_gemm_glu
 
 
 pytestmark = pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="needs ROCm")
@@ -64,3 +65,39 @@ def test_glu_576_matches_generic_kernel(monkeypatch):
     reference = int4_gemm_glu(x, *weights)
     monkeypatch.setenv("PI05_W4A4_M576", "1")
     assert torch.equal(int4_gemm_glu(x, *weights), reference)
+
+
+@pytest.mark.parametrize("k", [2048, 16384])
+def test_fast_quant_matches_reference(monkeypatch, k):
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1151"):
+        pytest.skip("needs gfx1151 WMMA")
+    x = torch.randn(576, k, dtype=torch.float16, device="cuda")
+    x[0].zero_()
+    x[1].fill_(1)
+    w = torch.randint(-(2**31), 2**31 - 1, (256, k // 8 + 4), dtype=torch.int32, device="cuda")
+    w[:, k // 8].view(torch.float32).uniform_(0.001, 0.02)
+    monkeypatch.setenv("PI05_W4A4_FAST_QUANT", "0")
+    reference = int4_gemm(x, w)
+    monkeypatch.setenv("PI05_W4A4_FAST_QUANT", "1")
+    assert torch.equal(int4_gemm(x, w), reference)
+
+
+def test_cached_condition_includes_target_time_and_keeps_dynamic_path():
+    cls = _resolve_snapflow_pi05_class()
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    model.gradient_checkpointing_enabled = False
+    model.config = SimpleNamespace(min_period=0.004, max_period=4.0, chunk_size=3)
+    model.action_in_proj = torch.nn.Linear(4, 8)
+    model.time_mlp_in = torch.nn.Linear(8, 8)
+    model.time_mlp_out = torch.nn.Linear(8, 8)
+    model.target_time_embed_mlp = torch.nn.Sequential(torch.nn.Linear(8, 8))
+    model.to(device="cuda", dtype=torch.bfloat16).eval()
+    actions = torch.randn(1, 3, 4, device="cuda", dtype=torch.bfloat16)
+    one = torch.ones(1, device="cuda")
+    ref = model.embed_suffix(actions, one, target_time=one)[3]
+    other = model.embed_suffix(actions, one, target_time=one / 2)[3]
+    model.cache_1step_condition()
+    assert torch.equal(model._condition_1step, ref)
+    assert not torch.equal(ref, other)
+    assert torch.equal(model.embed_suffix(actions, one, target_time=one / 2)[3], other)

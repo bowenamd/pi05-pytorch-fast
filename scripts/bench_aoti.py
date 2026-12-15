@@ -45,7 +45,8 @@ def _default_package(n_cams: int, n_tok: int) -> Path:
     kern = os.environ.get("PI05_W4A4_KERNEL", "v1")
     glu = "glu" if os.environ.get("PI05_W4A4_GLU", "0") != "0" else "noglu"
     cache_cam = "cachecam" if os.environ.get("PI05_CACHE_EMPTY_CAM", "0") != "0" else "nocache"
-    return cache / f"pi05_{n_cams}cam_{n_tok}tok_{w4}_{kern}_{glu}_{cache_cam}.pt2"
+    cond = "_staticcond" if os.environ.get("PI05_STATIC_COND") == "1" else ""
+    return cache / f"pi05_{n_cams}cam_{n_tok}tok_{w4}_{kern}_{glu}_{cache_cam}{cond}.pt2"
 
 
 def main() -> None:
