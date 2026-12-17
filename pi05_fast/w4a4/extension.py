@@ -43,12 +43,15 @@ def load_int4_gemm():
     csrc = Path(__file__).resolve().parent / "csrc"
 
     rocm_lib = sdk_root / "lib"
-    link_dir = Path("/tmp/pi05_fast_w4a4_rocm_lib")
-    link_dir.mkdir(parents=True, exist_ok=True)
-    soname = rocm_lib / "libamdhip64.so.7"
-    link = link_dir / "libamdhip64.so"
-    if soname.is_file() and not link.exists():
-        link.symlink_to(soname)
+    # Use the selected SDK's linker symlink, not one left by another ROCm venv.
+    link_dir = rocm_root / "lib"
+    if not (link_dir / "libamdhip64.so").is_file():
+        link_dir = Path(os.environ.get("TORCH_EXTENSIONS_DIR", "/tmp")) / "pi05_fast_w4a4_rocm_lib"
+        link_dir.mkdir(parents=True, exist_ok=True)
+        soname = rocm_lib / "libamdhip64.so.7"
+        link = link_dir / "libamdhip64.so"
+        if soname.is_file() and not link.exists():
+            link.symlink_to(soname)
     cuda_cflags = ["-O3", "-std=c++20", f"--rocm-path={rocm_root}"]
     for device_libs in (
         rocm_root / "amdgcn" / "bitcode",

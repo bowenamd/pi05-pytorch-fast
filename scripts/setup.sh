@@ -3,17 +3,19 @@
 #
 #   ROCM_ARCH=gfx1151 bash scripts/setup.sh -y
 #   source env.sh
+#   bash scripts/setup.sh --channel stable --skip-libero
+#   source env.stable.sh
 set -euo pipefail
 
 PKG_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VENV_DIR="${PI05_FAST_VENV:-${HOME}/.local/venvs/pi05-pytorch-fast}"
+CHANNEL=""
+VENV_DIR="${PI05_FAST_VENV:-}"
 PYTHON_BIN="${PI05_PYTHON:-python3.12}"
-ROCM_INDEX="${PI05_ROCM_INDEX:-https://rocm.nightlies.amd.com/whl-multi-arch/}"
+ROCM_INDEX="${PI05_ROCM_INDEX:-}"
 ROCM_ARCH="${ROCM_ARCH:-gfx1151}"
 ROCM_PREFIX="${ROCM_PATH:-/opt/rocm}"
 GFX_OVERRIDE="${HSA_OVERRIDE_GFX_VERSION:-11.5.1}"
 CONSTRAINTS="${PI05_TORCH_CONSTRAINTS:-${PKG_ROOT}/constraints-rocm.txt}"
-ENV_SNIPPET="${PKG_ROOT}/env.sh"
 LEROBOT_REF="${LEROBOT_GIT_REF:-6a788fbdb02cabfae60f7408636945df0b1eafa0}"
 LIBERO_SRC="${LIBERO_ROOT:-}"
 CLEAN=0
@@ -30,9 +32,10 @@ Usage: $(basename "$0") [options]
 Create a ROCm PyTorch venv + LeRobot PI05 + optional LIBERO (no ONNX / MIGraphX).
 
 Options:
-  --venv DIR           Virtualenv (default: ${HOME}/.local/venvs/pi05-pytorch-fast)
+  --channel NAME       stable or nightly; omit to keep the original ROCm environment
+  --venv DIR           Override ~/.local/venvs/pi05-pytorch-fast[-CHANNEL]
   --python BIN         Python interpreter (default: python3.12)
-  --rocm-index URL     AMD wheel index for torch
+  --rocm-index URL     Override the channel's AMD wheel index
   --arch GFX           ROCm arch tag (default: gfx1151)
   --constraints FILE   uv constraints for torch
   --rocm PATH          ROCm prefix for PATH / LD_LIBRARY_PATH
@@ -64,9 +67,18 @@ write_env_snippet() {
     echo "export PI05_W4A4_FUSE_QUANT=\"\${PI05_W4A4_FUSE_QUANT:-1}\""
     echo "export PYTORCH_TUNABLEOP_ENABLED=\"\${PYTORCH_TUNABLEOP_ENABLED:-1}\""
     echo "export PYTORCH_TUNABLEOP_TUNING=\"\${PYTORCH_TUNABLEOP_TUNING:-0}\""
-    echo "export PYTORCH_TUNABLEOP_FILENAME=\"\${PYTORCH_TUNABLEOP_FILENAME:-${PKG_ROOT}/configs/tunableop/gfx1151_fast%d.csv}\""
-    # Persistent: /tmp is wiped on reboot, and a cold cache re-runs timing-based autotuning (new numerics).
-    echo "export TORCHINDUCTOR_CACHE_DIR=\"\${TORCHINDUCTOR_CACHE_DIR:-\${XDG_CACHE_HOME:-\${HOME}/.cache}/pi05-pytorch-fast/inductor}\""
+    if [[ -n "${CHANNEL}" ]]; then
+      # The shipped TunableOp profiles and compiled kernels are stack-specific.
+      echo "export PI05_ROCM_CACHE=\"\${XDG_CACHE_HOME:-\${HOME}/.cache}/pi05-pytorch-fast/${CHANNEL}/${before_torch}\""
+      echo 'export TORCHINDUCTOR_CACHE_DIR="${PI05_ROCM_CACHE}/inductor"'
+      echo 'export TRITON_CACHE_DIR="${PI05_ROCM_CACHE}/triton"'
+      echo 'export TORCH_EXTENSIONS_DIR="${PI05_ROCM_CACHE}/extensions"'
+      echo 'export PYTORCH_TUNABLEOP_FILENAME="${PI05_ROCM_CACHE}/fast%d.csv"'
+    else
+      echo "export PYTORCH_TUNABLEOP_FILENAME=\"\${PYTORCH_TUNABLEOP_FILENAME:-${PKG_ROOT}/configs/tunableop/gfx1151_fast%d.csv}\""
+      # Persistent: /tmp is wiped on reboot, and a cold cache re-runs timing-based autotuning (new numerics).
+      echo "export TORCHINDUCTOR_CACHE_DIR=\"\${TORCHINDUCTOR_CACHE_DIR:-\${XDG_CACHE_HOME:-\${HOME}/.cache}/pi05-pytorch-fast/inductor}\""
+    fi
     echo "# shellcheck disable=SC1091"
     echo "source \"${VENV_DIR}/bin/activate\""
     echo "export PYTHONPATH=\"${PKG_ROOT}:\${PYTHONPATH:-}\""
@@ -101,6 +113,7 @@ PY
 
 status() {
   echo "pi05-pytorch-fast"
+  echo "  channel:      ${CHANNEL:-original}"
   echo "  package root: ${PKG_ROOT}"
   echo "  venv:         ${VENV_DIR}"
   echo "  env snippet:  ${ENV_SNIPPET}"
@@ -117,6 +130,12 @@ status() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --channel)
+      case "${2:-}" in
+        stable|nightly) CHANNEL="$2" ;;
+        *) die "--channel requires stable or nightly" ;;
+      esac
+      shift 2 ;;
     --venv) VENV_DIR="$2"; shift 2 ;;
     --python) PYTHON_BIN="$2"; shift 2 ;;
     --rocm-index) ROCM_INDEX="$2"; shift 2 ;;
@@ -134,6 +153,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -n "${CHANNEL}" ]]; then
+  ROCM_INDEX="${ROCM_INDEX:-https://${CHANNEL}.repo.amd.com/rocm/whl-next/}"
+else
+  ROCM_INDEX="${ROCM_INDEX:-https://rocm.nightlies.amd.com/whl-multi-arch/}"
+fi
+VENV_DIR="${VENV_DIR:-${HOME}/.local/venvs/pi05-pytorch-fast${CHANNEL:+-${CHANNEL}}}"
+ENV_SNIPPET="${PKG_ROOT}/env${CHANNEL:+.${CHANNEL}}.sh"
 VENV_DIR="${VENV_DIR/#\~/$HOME}"
 LIBERO_SRC="${LIBERO_SRC/#\~/$HOME}"
 
@@ -170,9 +196,15 @@ log "Installing ROCm PyTorch from ${INDEX_URL} (arch ${ROCM_ARCH})"
 torch_pip_args=(
   --index-url https://pypi.org/simple
   --extra-index-url "${INDEX_URL}"
-  --prerelease allow
+  --index-strategy first-index
   --refresh
 )
+if [[ "${CHANNEL}" != stable ]]; then
+  torch_pip_args+=(--prerelease allow)
+fi
+if [[ -n "${CHANNEL}" ]]; then
+  torch_pip_args+=(--upgrade-package torch --upgrade-package torchvision --upgrade-package torchaudio --upgrade-package rocm)
+fi
 if [[ -x "${PY}" ]] && ! "${PY}" -c "import torch, sys; sys.exit(0 if torch.version.hip else 1)" >/dev/null 2>&1; then
   if "${PY}" -c "import torch" >/dev/null 2>&1; then
     log "Existing torch is not a ROCm build; reinstalling torch/torchvision/torchaudio"
@@ -199,7 +231,8 @@ log "Installing ninja + safetensors (W4A4 HIP extension + pack)"
 uv pip install --python "${PY}" ninja safetensors --extra-index-url https://pypi.org/simple
 
 log "Installing lerobot[pi,dataset] @ ${LEROBOT_REF} --no-deps"
-uv pip install --python "${PY}" --no-deps \
+# The policy stubs below must not modify hardlinks in other venvs or uv's cache.
+uv pip install --python "${PY}" --no-deps --link-mode copy \
   "lerobot[pi,dataset]@git+https://github.com/huggingface/lerobot.git@${LEROBOT_REF}"
 uv pip install --python "${PY}" \
   -r "${PKG_ROOT}/requirements-lerobot-runtime.txt" \

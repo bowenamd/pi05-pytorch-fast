@@ -2,6 +2,8 @@ eval_out/
 models/w4a4_prefix/
 .vendor/
 env.sh
+env.stable.sh
+env.nightly.sh
 __pycache__/
 *.pyc
 .venv/

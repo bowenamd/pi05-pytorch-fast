@@ -1,8 +1,8 @@
 # ROCm PyTorch for pi05-pytorch-fast (gfx1151 / Strix Halo).
 # Installed by: ROCM_ARCH=gfx1151 bash scripts/setup.sh -y
 #
-# Uses AMD manylinux index (same family as onnx-infer/python). Override with:
-#   PI05_ROCM_INDEX=https://rocm.nightlies.amd.com/v2-staging/gfx1151 bash scripts/setup.sh
+# Use --channel stable or --channel nightly for AMD's whl-next indexes.
+# PI05_ROCM_INDEX or --rocm-index overrides the selected index.
 torch[device-gfx1151]
 torchvision[device-gfx1151]
 torchaudio

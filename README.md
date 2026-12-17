@@ -91,6 +91,42 @@ python scripts/pack_w4a4_prefix.py \
    [HIP extension](pi05_fast/w4a4/csrc/int4_gemm.cu) and compiles the model;
    a cold start can take minutes.
 
+### Stable and Nightly ROCm environments
+
+Use `--channel` to install [AMD Stable](https://stable.repo.amd.com/rocm/whl-next/)
+or [AMD Nightly](https://nightly.repo.amd.com/rocm/whl-next/) alongside the
+original environment. Omit `--skip-libero` if you also need simulation.
+
+```bash
+bash scripts/setup.sh --channel stable --skip-libero -y
+bash scripts/setup.sh --channel nightly --skip-libero -y
+bash scripts/setup.sh --channel stable --status
+```
+
+| Channel | Default venv under `~/.local/venvs/` | Activation for Python commands |
+|---|---|---|
+| Omitted (original index) | `pi05-pytorch-fast` | `source env.sh` |
+| `stable` | `pi05-pytorch-fast-stable` | `source env.stable.sh` |
+| `nightly` | `pi05-pytorch-fast-nightly` | `source env.nightly.sh` |
+
+Rerunning setup with a named channel requests newer compatible ROCm and PyTorch
+packages for that channel. `--venv` and `--rocm-index` override its defaults.
+Use a fresh shell per environment. The channels share checkpoints and packed
+weights but have separate Inductor, Triton, extension and TunableOp caches keyed
+by channel and PyTorch build. The shipped TunableOp CSVs target the original
+stack. For an untuned latency comparison, run the following sequentially from
+a fresh shell; the wrapper activates the selected venv itself:
+
+```bash
+export PYTORCH_TUNABLEOP_ENABLED=0 PI05_BENCH_WARMUP=200 PI05_BENCH_ITERS=100
+bash scripts/bench_2cam_fast.sh
+bash scripts/bench_2cam_fast.sh --channel stable
+bash scripts/bench_2cam_fast.sh --channel nightly
+```
+
+Keep the power settings fixed. This compares complete stacks, including the
+PyTorch and Triton versions, not just the ROCm runtime.
+
 ## Two-camera benchmark
 
 The quickest way is [bench_2cam_fast.sh](scripts/bench_2cam_fast.sh). It applies
