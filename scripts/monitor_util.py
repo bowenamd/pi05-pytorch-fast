@@ -28,8 +28,9 @@ import psutil
 _GM_FMT = "@HBB HH16HH HH8H16H HHHH Q IHIIII 16H HHH 8H 16HHH 7I I"
 _GM = {
     "gfx_activity": 22, "dram_reads": 48, "dram_writes": 49, "socket_power": 53,
-    "apu_power": 55, "gfx_power": 56, "gfxclk": 78, "fclk": 82, "uclk": 84,
+    "apu_power": 55, "gfx_power": 56, "gfxclk": 78, "fclk": 82, "uclk": 84, "gfx_limit_mhz": 103,
 }
+_THROTTLE = ("prochot", "spl", "fppt", "sppt", "thm_core", "thm_gfx", "thm_soc")
 # (phase entered, stdout regex) in order; "init" is the phase before any marker.
 PHASE_MARKERS = [
     ("load", r"^loading "),
@@ -65,6 +66,8 @@ def _gpu_sample(dev: Path) -> dict:
     if (fmt_rev, content_rev) == (3, 0):
         v = struct.unpack_from(_GM_FMT, raw)
         s.update({k: v[i] for k, i in _GM.items()})
+        s["gfx_temp_c"] = v[3] / 100
+        s.update({f"throttle_{k}": v[i] for i, k in enumerate(_THROTTLE, start=104)})
         s["dram_total_mbps"] = s["dram_reads"] + s["dram_writes"]
         s["dram_bw_pct"] = 100.0 * s["dram_total_mbps"] / DRAM_PEAK_MBPS
         for k in ("socket_power", "apu_power", "gfx_power"):
@@ -151,13 +154,19 @@ def _summarize(rows: list[dict], ncpu: int) -> None:
     if not rows:
         print("[monitor] no samples in steady window", flush=True)
         return
-    keys = [k for k in rows[0] if k not in ("t", "phase")]
+    keys = [k for k in rows[0] if k not in ("t", "phase") and not k.startswith("throttle_")]
     print(f"\n[monitor] steady window: {len(rows)} samples, "
           f"{rows[-1]['t'] - rows[0]['t']:.1f}s, {ncpu} logical CPUs", flush=True)
     print(f"{'metric':<20}{'mean':>12}{'p50':>12}{'max':>12}")
     for k in keys:
         vals = [r[k] for r in rows if k in r]
         print(f"{k:<20}{statistics.fmean(vals):>12.1f}{statistics.median(vals):>12.1f}{max(vals):>12.1f}")
+    if "throttle_prochot" in rows[0]:
+        print("Throttle residency deltas (raw firmware counters, not percentages):")
+        for name in _THROTTLE:
+            key = f"throttle_{name}"
+            delta = rows[-1][key] - rows[0][key]
+            print(f"{key:<20}{delta if delta >= 0 else 'reset/wrap'}")
     print("notes: proc_cpu_pct is per-core % summed over the process tree (100 = 1 core); "
           f"dram_bw_pct is vs {DRAM_PEAK_MBPS / 1000:.0f} GB/s peak; gpu_metrics are SMU "
           "time-filtered (see skip-after-start).", flush=True)

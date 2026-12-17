@@ -164,23 +164,33 @@ fi
 PY="${VENV_DIR}/bin/python"
 INDEX_URL="${ROCM_INDEX%/}/"
 log "Installing ROCm PyTorch from ${INDEX_URL} (arch ${ROCM_ARCH})"
+# uv gives --extra-index-url priority over --index-url. Keep the ROCm index first
+# with the default first-index strategy: PyPI's final torch release (CUDA build)
+# would otherwise outrank the ROCm index's X.Y.Za0 pre-releases.
+torch_pip_args=(
+  --index-url https://pypi.org/simple
+  --extra-index-url "${INDEX_URL}"
+  --prerelease allow
+  --refresh
+)
+if [[ -x "${PY}" ]] && ! "${PY}" -c "import torch, sys; sys.exit(0 if torch.version.hip else 1)" >/dev/null 2>&1; then
+  if "${PY}" -c "import torch" >/dev/null 2>&1; then
+    log "Existing torch is not a ROCm build; reinstalling torch/torchvision/torchaudio"
+    torch_pip_args+=(--reinstall-package torch --reinstall-package torchvision --reinstall-package torchaudio)
+  fi
+fi
 if [[ -f "${CONSTRAINTS}" && -s "${CONSTRAINTS}" ]]; then
-  uv pip install --python "${PY}" \
-    -r "${CONSTRAINTS}" \
-    --index-url "${INDEX_URL}" \
-    --extra-index-url https://pypi.org/simple \
-    --prerelease allow \
-    --index-strategy unsafe-best-match \
-    --refresh
+  uv pip install --python "${PY}" -r "${CONSTRAINTS}" "${torch_pip_args[@]}"
 else
   uv pip install --python "${PY}" \
     "torch[device-${ROCM_ARCH}]" "torchvision[device-${ROCM_ARCH}]" torchaudio "rocm[devel]" \
-    --index-url "${INDEX_URL}" \
-    --extra-index-url https://pypi.org/simple \
-    --prerelease allow \
-    --index-strategy unsafe-best-match \
-    --refresh
+    "${torch_pip_args[@]}"
 fi
+"${PY}" -c "import torch, sys; sys.exit(0 if torch.version.hip else 1)" \
+  || die "torch $("${PY}" -c 'import torch; print(torch.__version__)') is not a ROCm build"
+
+log "Expanding rocm[devel] tree (thrust/rocprim headers for the W4A4 HIP extension)"
+"${VENV_DIR}/bin/rocm-sdk" init
 
 before_torch="$("${PY}" -c "import torch; print(torch.__version__)")"
 log "torch (keep ROCm): ${before_torch}"

@@ -48,8 +48,15 @@ postprocessing and simulation. This is **not** camera-to-actuator latency.
 ## One-time setup
 
 Run the commands from the repository root in Bash. You need a working AMD GPU
-driver, Python 3.12, `uv` and Git. The following versions describe the measured
-machine, not a lockfile:
+driver, Python 3.12, `uv` and Git. Some dependencies (`evdev`, `egl-probe`) and
+the W4A4 HIP extension build from source, and ROCm needs access to `/dev/kfd`:
+
+```bash
+sudo apt install -y build-essential python3.12-dev cmake
+sudo usermod -aG render,video "$USER"   # then log out and back in
+```
+
+The following versions describe the measured machine, not a lockfile:
 
 | Component | Measured environment |
 |---|---|
@@ -86,7 +93,16 @@ python scripts/pack_w4a4_prefix.py \
 
 ## Two-camera benchmark
 
-Copy this block after setup. The Bash array keeps the optimized settings local
+The quickest way is [bench_2cam_fast.sh](scripts/bench_2cam_fast.sh). It applies
+every setting below, runs 100 timed calls and checks both log markers. Override
+any setting from the environment, e.g.
+`PI05_BENCH_ITERS=300 bash scripts/bench_2cam_fast.sh`.
+
+```bash
+bash scripts/bench_2cam_fast.sh
+```
+
+To run it by hand, copy this block after setup. The Bash array keeps the optimized settings local
 to each `env` command and can also be reused for the LIBERO test below.
 
 ```bash
@@ -425,6 +441,9 @@ summary skips the first two seconds by default. SMU metrics are filtered over
 roughly one second, and DRAM bandwidth includes CPU and GPU traffic. Use
 system memory above idle rather than summed process RSS: Inductor workers
 can count the same shared libraries multiple times.
+On `gpu_metrics` v3.0 the summary also prints `gfx_temp_c`, `gfx_limit_mhz`
+and power (`spl`, `fppt`, `sppt`) and thermal (`thm_*`) throttle counters.
+The counters are raw firmware deltas over the steady window, not percentages.
 
 ### Memory footprint
 
